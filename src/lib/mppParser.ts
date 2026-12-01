@@ -825,6 +825,15 @@ export function parseSheetData(
     );
   }
 
+  const wilayahHeaderLabel =
+    mapping.wilayahCol !== null
+      ? (detected.headers[mapping.wilayahCol] ?? '').trim().toLowerCase()
+      : '';
+  const mppHeaderLabel =
+    mapping.mppNameCol !== null
+      ? (detected.headers[mapping.mppNameCol] ?? '').trim().toLowerCase()
+      : '';
+
   const dataRows = rows.slice(mapping.headerRowIndex + 1);
   const records: MppRecord[] = [];
   let lastWilayah = '';
@@ -850,6 +859,14 @@ export function parseSheetData(
     const rawLayanan = mapping.jenisLayananCol !== null ? normalizeText(row[mapping.jenisLayananCol]) : '';
     const rawBulan = mapping.bulanCol !== null ? normalizeText(row[mapping.bulanCol]) : '';
 
+    // Skip repeated sub-header rows (e.g., a second "Nama KC" header before regional summary tables)
+    if (
+      (wilayahHeaderLabel && rawWilayah.toLowerCase() === wilayahHeaderLabel) ||
+      (mppHeaderLabel && rawMppName.toLowerCase() === mppHeaderLabel)
+    ) {
+      return;
+    }
+
     // Skip Wilayah I..XII recapitulation rows or labels
     if (isRomanWilayahLabel(rawWilayah)) {
       if (!rawMppName || isRomanWilayahLabel(rawMppName)) {
@@ -860,8 +877,26 @@ export function parseSheetData(
       return;
     }
 
-    // In monthly KC rekapitulasi mode, skip rows with no Nama KC value
-    if (monthlyOnlyMode && mapping.wilayahCol !== null && !rawWilayah) {
+    // Skip unlabeled subtotal / grand-total rows when KC/Wilayah is the row identifier
+    if (
+      mapping.wilayahCol !== null &&
+      mapping.mppNameCol === null &&
+      !rawWilayah &&
+      (monthlyOnlyMode || (!rawStatus && !rawPks && !rawPeserta && !rawLayanan))
+    ) {
+      return;
+    }
+
+    // Also skip unlabeled numeric-only subtotal/total rows in general MPP sheets
+    if (
+      (mapping.wilayahCol !== null || mapping.mppNameCol !== null) &&
+      !rawWilayah &&
+      !rawMppName &&
+      !rawStatus &&
+      !rawPks &&
+      !rawPeserta &&
+      !rawLayanan
+    ) {
       return;
     }
 
@@ -1039,7 +1074,10 @@ export function filterRecords(records: MppRecord[], filters: FilterState): MppRe
   const query = filters.searchQuery.trim().toLowerCase();
 
   return records.filter((rec) => {
-    if (filters.wilayahKerja !== 'all' && rec.wilayahKerja !== filters.wilayahKerja) {
+    if (
+      filters.wilayahKerja !== 'all' &&
+      rec.wilayahKerja.trim().toLowerCase() !== filters.wilayahKerja.trim().toLowerCase()
+    ) {
       return false;
     }
 
@@ -1111,13 +1149,29 @@ export function filterRecords(records: MppRecord[], filters: FilterState): MppRe
   });
 }
 
+function isAllUpperMultiChar(val: string): boolean {
+  const letters = val.replace(/[^a-zA-Z]/g, '');
+  return letters.length > 3 && letters === letters.toUpperCase();
+}
+
+function choosePreferredLabel(existing: string | undefined, incoming: string): string {
+  if (!existing) return incoming;
+  if (isAllUpperMultiChar(existing) && !isAllUpperMultiChar(incoming)) {
+    return incoming;
+  }
+  return existing;
+}
+
 export function extractFilterOptions(records: MppRecord[]) {
-  const wilayahSet = new Set<string>();
+  const wilayahMap = new Map<string, string>();
   const pesertaSet = new Set<string>();
   const layananSet = new Set<string>();
 
   for (const r of records) {
-    if (r.wilayahKerja) wilayahSet.add(r.wilayahKerja);
+    if (r.wilayahKerja) {
+      const key = r.wilayahKerja.trim().toLowerCase();
+      wilayahMap.set(key, choosePreferredLabel(wilayahMap.get(key), r.wilayahKerja.trim()));
+    }
 
     if (Object.keys(r.pesertaBreakdown).length > 0) {
       Object.keys(r.pesertaBreakdown).forEach((k) => pesertaSet.add(k));
@@ -1133,7 +1187,7 @@ export function extractFilterOptions(records: MppRecord[]) {
   }
 
   return {
-    wilayahOptions: Array.from(wilayahSet).sort((a, b) => a.localeCompare(b, 'id')),
+    wilayahOptions: Array.from(wilayahMap.values()).sort((a, b) => a.localeCompare(b, 'id')),
     statusOptions: ['Onsite', 'Tidak Ada'],
     pesertaOptions: Array.from(pesertaSet).sort((a, b) => a.localeCompare(b, 'id')),
     layananOptions: Array.from(layananSet).sort((a, b) => a.localeCompare(b, 'id')),
@@ -1531,6 +1585,7 @@ export function aggregateDashboardData(
   const wilayahMap = new Map<
     string,
     {
+      displayName: string;
       mppSet: Set<string>;
       explicitMppSum: number;
       transaksi: number;
@@ -1560,13 +1615,15 @@ export function aggregateDashboardData(
   for (const rec of records) {
     const tx = getEffectiveRecordTransaksi(rec, filters);
     totalTransaksi += tx;
-    const mppKey = `${rec.wilayahKerja}::${rec.namaMpp}`;
+    const wilayahKey = rec.wilayahKerja.trim().toLowerCase();
+    const mppKey = `${wilayahKey}::${rec.namaMpp.trim().toLowerCase()}`;
     globalMppSet.add(mppKey);
     globalExplicitMppSum += rec.jumlahMpp;
 
     // Wilayah aggregation
-    if (!wilayahMap.has(rec.wilayahKerja)) {
-      wilayahMap.set(rec.wilayahKerja, {
+    if (!wilayahMap.has(wilayahKey)) {
+      wilayahMap.set(wilayahKey, {
+        displayName: rec.wilayahKerja.trim(),
         mppSet: new Set(),
         explicitMppSum: 0,
         transaksi: 0,
@@ -1578,7 +1635,8 @@ export function aggregateDashboardData(
         pesertaCounts: new Map(),
       });
     }
-    const wEntry = wilayahMap.get(rec.wilayahKerja)!;
+    const wEntry = wilayahMap.get(wilayahKey)!;
+    wEntry.displayName = choosePreferredLabel(wEntry.displayName, rec.wilayahKerja.trim());
     wEntry.mppSet.add(rec.namaMpp);
     wEntry.explicitMppSum += rec.jumlahMpp;
     wEntry.transaksi += tx;
@@ -1718,8 +1776,8 @@ export function aggregateDashboardData(
   const usesPetugasBreakdownCols = mapping.petugasBreakdownCols.length > 0;
   const usesExplicitPetugas = usesPetugasBreakdownCols || usesExplicitMppCount;
 
-  const wilayahList: WilayahAggregation[] = Array.from(wilayahMap.entries())
-    .map(([wilayahKerja, data]) => {
+  const wilayahList: WilayahAggregation[] = Array.from(wilayahMap.values())
+    .map((data) => {
       const jumlahMpp = usesExplicitMppCount ? data.explicitMppSum : data.mppSet.size;
       const onsiteCount = usesExplicitPetugas
         ? data.onsiteExplicitSum
@@ -1742,7 +1800,7 @@ export function aggregateDashboardData(
         }
       });
       return {
-        wilayahKerja,
+        wilayahKerja: data.displayName,
         jumlahMpp,
         jumlahTransaksi: data.transaksi,
         shareTransaksi: totalTransaksi > 0 ? (data.transaksi / totalTransaksi) * 100 : 0,
