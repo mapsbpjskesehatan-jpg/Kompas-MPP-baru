@@ -1,5 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Cloud, Eye, EyeOff, KeyRound, Lock, ShieldCheck, User, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  Cloud,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  ShieldCheck,
+  Smartphone,
+  User,
+  X,
+} from 'lucide-react';
 import { MppAuthCredentialDoc } from '../lib/firestoreSyncService';
 
 interface AuthCredentialModalProps {
@@ -30,6 +42,20 @@ export const AuthCredentialModal: React.FC<AuthCredentialModalProps> = ({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
+  const liveAppUrl = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const handleCopyLiveUrl = async () => {
+    if (!liveAppUrl) return;
+    try {
+      await navigator.clipboard.writeText(liveAppUrl);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2500);
+    } catch {
+      // Fallback ignored if clipboard permission unavailable
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -38,6 +64,7 @@ export const AuthCredentialModal: React.FC<AuthCredentialModalProps> = ({
     setConfirmPassword('');
     setErrorMsg(null);
     setSuccessMsg(null);
+    setCopiedUrl(false);
   }, [isOpen, cloudCredential?.username, currentUsername]);
 
   if (!isOpen) return null;
@@ -89,7 +116,7 @@ export const AuthCredentialModal: React.FC<AuthCredentialModalProps> = ({
       aria-modal="true"
       aria-labelledby="auth-cred-modal-title"
     >
-      <div className="bg-white rounded-2xl max-w-lg w-full overflow-hidden surface-3d border border-slate-200">
+      <div className="bg-white rounded-2xl max-w-lg w-full overflow-hidden surface-3d border border-slate-200 max-h-[92vh] overflow-y-auto">
         <div className="px-6 py-4 bg-gradient-to-r from-[#0B2242] via-[#133864] to-[#0D5B61] text-white flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
@@ -149,6 +176,42 @@ export const AuthCredentialModal: React.FC<AuthCredentialModalProps> = ({
               </div>
             </div>
             <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
+          </div>
+
+          {/* Akses Perangkat Lain & Live */}
+          <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-teal-900">
+                <Smartphone className="w-4 h-4 text-teal-700 shrink-0" />
+                <span>Akses Perangkat Lain &amp; Live</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyLiveUrl()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-white border border-teal-200 text-teal-800 hover:bg-teal-100/70 cursor-pointer"
+              >
+                {copiedUrl ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Tersalin</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Salin Link</span>
+                  </>
+                )}
+              </button>
+            </div>
+            {liveAppUrl && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-white/90 border border-teal-100 font-mono text-[11px] text-slate-700 truncate select-all">
+                {liveAppUrl}
+              </div>
+            )}
+            <p className="text-[11px] text-teal-900/80 leading-relaxed">
+              Perangkat lain (HP, tablet, laptop) dapat membuka tautan live/Share App lalu masuk dengan{' '}
+              <span className="font-semibold">Single Login ({username || 'KompasMPP'})</span>. Data spreadsheet dan input manual Cloud tetap sinkron tanpa harus login email admin.
+            </p>
           </div>
 
           {!isFirebaseAuthenticated ? (

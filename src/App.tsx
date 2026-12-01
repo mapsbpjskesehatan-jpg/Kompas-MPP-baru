@@ -161,11 +161,33 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isManualEntryModalOpen, setIsManualEntryModalOpen] = useState<boolean>(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
-  const [manualEntries, setManualEntries] = useState<MppManualEntryDoc[]>([]);
+  const [firestoreManualEntries, setFirestoreManualEntries] = useState<MppManualEntryDoc[]>([]);
+  const [serverManualEntries, setServerManualEntries] = useState<MppManualEntryDoc[]>([]);
   const [cloudCredential, setCloudCredential] = useState<MppAuthCredentialDoc | null>(null);
   const [firestoreMappingsByKey, setFirestoreMappingsByKey] = useState<
     Record<string, Partial<ColumnMapping>>
   >({});
+
+  const hasFirestoreEntriesSnapshotRef = useRef<boolean>(false);
+  const didBootstrapCloudCredRef = useRef<boolean>(false);
+
+  const manualEntries = useMemo<MppManualEntryDoc[]>(() => {
+    const map = new Map<string, MppManualEntryDoc>();
+    for (const item of serverManualEntries) {
+      map.set(item.entryId, item);
+    }
+    for (const item of firestoreManualEntries) {
+      map.set(item.entryId, item);
+    }
+    if (
+      firebaseUser?.emailVerified &&
+      firebaseUser.email?.toLowerCase() === 'maps.bpjskesehatan@gmail.com' &&
+      hasFirestoreEntriesSnapshotRef.current
+    ) {
+      return firestoreManualEntries;
+    }
+    return Array.from(map.values());
+  }, [serverManualEntries, firestoreManualEntries, firebaseUser]);
 
   const lastModifiedRef = useRef<string | undefined>(undefined);
   const lastValuesHashRef = useRef<string>('');
@@ -213,9 +235,6 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  const hasFirestoreEntriesSnapshotRef = useRef<boolean>(false);
-  const didBootstrapCloudCredRef = useRef<boolean>(false);
-
   // Attach Firestore real-time listeners & upsert profile when Firebase user is verified
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
@@ -227,7 +246,7 @@ export default function App() {
     void upsertUserProfile(firebaseUser);
     const unsubEntries = subscribeManualEntries(firebaseUser, (items) => {
       hasFirestoreEntriesSnapshotRef.current = true;
-      setManualEntries(items);
+      setFirestoreManualEntries(items);
     });
     const unsubMappings = subscribeColumnMappings(firebaseUser, (maps) => {
       setFirestoreMappingsByKey(maps);
@@ -502,12 +521,8 @@ export default function App() {
           return false;
         }
 
-        if (
-          Array.isArray(data.manualEntries) &&
-          data.manualEntries.length > 0 &&
-          !firebaseUserRef.current
-        ) {
-          setManualEntries(data.manualEntries);
+        if (Array.isArray(data.manualEntries)) {
+          setServerManualEntries(data.manualEntries);
         }
 
         const valuesMap = data.valuesByTitle ?? {};
@@ -1272,7 +1287,8 @@ export default function App() {
     setServerValuesByTitle({});
     setUser(null);
     setFirebaseUser(null);
-    setManualEntries([]);
+    setFirestoreManualEntries([]);
+    setServerManualEntries([]);
     setCloudCredential(null);
     setIsAuthModalOpen(false);
     setFirestoreMappingsByKey({});
@@ -2204,38 +2220,41 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar Contract */}
-        <header className="bg-white/95 backdrop-blur-xs border-b border-slate-200/90 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.08)] px-6 py-2.5 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="bg-white/95 backdrop-blur-xs border-b border-slate-200/90 shadow-[0_2px_10px_-4px_rgba(15,23,42,0.08)] px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 border border-slate-200 rounded-md cursor-pointer"
+              className="lg:hidden p-1.5 text-slate-600 hover:text-slate-900 border border-slate-200 rounded-md cursor-pointer shrink-0"
               aria-label="Buka menu navigasi"
             >
               <Menu className="w-4 h-4" />
             </button>
-            <div className="flex items-center gap-3 text-sm min-w-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 text-sm min-w-0">
               <img
                 src={KOMPAS_MPP_LOGO}
                 alt="Logo KOMPAS MPP BPJS Kesehatan"
                 referrerPolicy="no-referrer"
-                className="h-8 w-auto object-contain shrink-0"
+                className="h-7 sm:h-8 w-auto object-contain shrink-0"
               />
               <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
                 /
               </span>
-              <span className="text-teal-700 font-medium truncate">{activePeriodLabel}</span>
+              <span className="text-teal-700 font-medium truncate hidden sm:inline">
+                {activePeriodLabel}
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 ml-auto">
             <button
               type="button"
               onClick={() => setIsManualEntryModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-gradient-to-r from-[#143763] to-[#081A33] hover:from-[#19457C] hover:to-[#0C2547] rounded-lg cursor-pointer whitespace-nowrap shrink-0 btn-3d-navy"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-semibold text-white bg-gradient-to-r from-[#143763] to-[#081A33] hover:from-[#19457C] hover:to-[#0C2547] rounded-lg cursor-pointer whitespace-nowrap shrink-0 btn-3d-navy"
             >
               <PlusCircle className="w-3.5 h-3.5 text-teal-300" />
-              Input Data MPP
+              <span>Input Data</span>
+              <span className="hidden sm:inline">MPP</span>
             </button>
             <button
               type="button"
@@ -2243,7 +2262,7 @@ export default function App() {
                 !activeFile && needsAuth ? void handleLogin() : void handleManualSync()
               }
               disabled={isSyncing || isInitialLoading || isLoggingIn || isConnectingPublic}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-600 hover:to-emerald-500 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap shrink-0 btn-3d-primary"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-600 hover:to-emerald-500 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap shrink-0 btn-3d-primary"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`}
@@ -2251,10 +2270,10 @@ export default function App() {
               {!activeFile && needsAuth
                 ? isLoggingIn
                   ? 'Menghubungkan...'
-                  : 'Hubungkan Spreadsheet'
+                  : 'Hubungkan'
                 : isSyncing
                 ? 'Menyinkronkan...'
-                : 'Sinkronkan Sekarang'}
+                : 'Sinkronkan'}
             </button>
           </div>
         </header>

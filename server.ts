@@ -1216,6 +1216,7 @@ async function startServer() {
             available: true,
             mode: 'server_live',
             ...liveFetchCache.data,
+            manualEntries: savedSnapshot?.manualEntries ?? [],
           });
           return;
         }
