@@ -129,4 +129,11 @@ export const DIRTY_DOZEN_PAYLOADS = [
     payload: { jumlahTransaksi: 999 },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '13. Weak Password Hash / Unauthenticated AuthCredential Read',
+    auth: { uid: 'user-b', token: { email: 'userb@example.com', email_verified: true } },
+    path: 'mpp_workspaces/kompas_mpp_default/auth_credentials/single_login',
+    operation: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
 ] as const;

@@ -23,7 +23,11 @@ const SESSION_SECRET =
 interface StoredCredential {
   username: string;
   salt: string;
-  hash: Buffer;
+  hashHex: string;
+  algorithm: 'scrypt' | 'pbkdf2_sha256';
+  iterations?: number;
+  source: 'claimed' | 'cloud_firestore';
+  updatedAt?: string;
 }
 
 interface SessionRecord {
@@ -36,7 +40,7 @@ interface RateLimitBucket {
   resetAt: number;
 }
 
-// In-memory store for claimed first-run setup credential (overridden whenever env password is set)
+// In-memory + hash-only persisted store for Single Login credential (overridden whenever env password is set)
 let claimedCredential: StoredCredential | null = null;
 const activeSessions = new Map<string, SessionRecord>();
 const loginAttempts = new Map<string, RateLimitBucket>();
@@ -49,6 +53,37 @@ function safeStringEqual(a: string, b: string): boolean {
 
 function hashPasswordScrypt(password: string, salt: string): Buffer {
   return crypto.scryptSync(password, salt, 64);
+}
+
+function hashPasswordPbkdf2Hex(
+  password: string,
+  saltHex: string,
+  iterations = 100_000
+): string {
+  return crypto
+    .pbkdf2Sync(
+      Buffer.from(password, 'utf8'),
+      Buffer.from(saltHex, 'hex'),
+      iterations,
+      32,
+      'sha256'
+    )
+    .toString('hex');
+}
+
+function verifyStoredCredential(rawPassword: string, cred: StoredCredential): boolean {
+  if (cred.algorithm === 'pbkdf2_sha256') {
+    const iterations =
+      typeof cred.iterations === 'number' && Number.isFinite(cred.iterations)
+        ? Math.max(100_000, Math.min(600_000, Math.round(cred.iterations)))
+        : 100_000;
+    const actualHex = hashPasswordPbkdf2Hex(rawPassword, cred.salt, iterations);
+    return safeStringEqual(actualHex.toLowerCase(), cred.hashHex.toLowerCase());
+  }
+  const actualBuf = hashPasswordScrypt(rawPassword, cred.salt);
+  const expectedBuf = Buffer.from(cred.hashHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
 function getEnvCredential(): { username: string; password: string } | null {
@@ -221,8 +256,147 @@ interface ServerSpreadsheetSnapshot {
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const SNAPSHOT_FILE = path.resolve(DATA_DIR, 'mpp-snapshot.json');
+const AUTH_CREDENTIAL_FILE = path.resolve(DATA_DIR, 'mpp-auth-credential.json');
+const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
+const ADMIN_EMAIL = 'maps.bpjskesehatan@gmail.com';
 const LIVE_CACHE_TTL_MS = 15_000;
 const FETCH_TIMEOUT_MS = 15_000;
+
+let firebaseProjectId = '';
+let firebaseCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function loadFirebaseProjectId(): Promise<void> {
+  try {
+    const raw = await fs.readFile(FIREBASE_CONFIG_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+      firebaseProjectId = parsed.projectId.trim();
+    }
+  } catch {
+    // Non-fatal if config file is missing
+  }
+}
+
+async function fetchGoogleFirebaseCerts(): Promise<Record<string, string>> {
+  if (firebaseCertCache && Date.now() < firebaseCertCache.expiresAt) {
+    return firebaseCertCache.certs;
+  }
+  const res = await fetchWithTimeout(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+    { headers: { Accept: 'application/json' } }
+  );
+  if (!res.ok) {
+    throw new Error('FIREBASE_CERTS_UNAVAILABLE');
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, parseInt(maxAgeMatch[1], 10)) * 1000 : 3600_000;
+  firebaseCertCache = {
+    certs,
+    expiresAt: Date.now() + ttlMs,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
+  if (!firebaseProjectId || typeof idToken !== 'string') return null;
+  const parts = idToken.trim().split('.');
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
+
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || !header.kid) return null;
+
+    const certs = await fetchGoogleFirebaseCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
+    if (!sigValid) return null;
+
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: unknown;
+      iss?: unknown;
+      sub?: unknown;
+      exp?: unknown;
+      iat?: unknown;
+      email?: unknown;
+      email_verified?: unknown;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== firebaseProjectId) return null;
+    if (payload.iss !== `https://securetoken.google.com/${firebaseProjectId}`) return null;
+    if (typeof payload.sub !== 'string' || !payload.sub) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
+    if (typeof payload.email !== 'string' || payload.email_verified !== true) return null;
+
+    return {
+      uid: payload.sub,
+      email: payload.email.toLowerCase(),
+      emailVerified: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadAuthCredentialFromDisk(): Promise<void> {
+  try {
+    const content = await fs.readFile(AUTH_CREDENTIAL_FILE, 'utf8');
+    const parsed = JSON.parse(content) as Partial<StoredCredential>;
+    if (
+      typeof parsed.username === 'string' &&
+      /^[a-zA-Z0-9_.\-]{3,64}$/.test(parsed.username) &&
+      typeof parsed.salt === 'string' &&
+      /^[a-fA-F0-9]{16,128}$/.test(parsed.salt) &&
+      typeof parsed.hashHex === 'string' &&
+      /^[a-fA-F0-9]{32,256}$/.test(parsed.hashHex) &&
+      parsed.algorithm === 'pbkdf2_sha256'
+    ) {
+      claimedCredential = {
+        username: parsed.username,
+        salt: parsed.salt.toLowerCase(),
+        hashHex: parsed.hashHex.toLowerCase(),
+        algorithm: 'pbkdf2_sha256',
+        iterations:
+          typeof parsed.iterations === 'number' &&
+          parsed.iterations >= 100_000 &&
+          parsed.iterations <= 600_000
+            ? Math.round(parsed.iterations)
+            : 100_000,
+        source: parsed.source === 'cloud_firestore' ? 'cloud_firestore' : 'claimed',
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+      };
+    }
+  } catch {
+    // No persisted hashed credential on disk yet
+  }
+}
+
+async function persistAuthCredentialToDisk(cred: StoredCredential): Promise<void> {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    const tempFile = path.resolve(DATA_DIR, `mpp-auth-credential.${process.pid}.tmp`);
+    await fs.writeFile(tempFile, JSON.stringify(cred), 'utf8');
+    await fs.rename(tempFile, AUTH_CREDENTIAL_FILE);
+  } catch (err) {
+    console.warn('Gagal menyimpan hash kredensial:', err instanceof Error ? err.message : err);
+  }
+}
 
 let savedSnapshot: ServerSpreadsheetSnapshot | null = null;
 let liveFetchCache: {
@@ -749,6 +923,8 @@ async function fetchLiveSpreadsheet(spreadsheetId: string): Promise<ServerSpread
 }
 
 async function startServer() {
+  await loadFirebaseProjectId();
+  await loadAuthCredentialFromDisk();
   await loadSnapshotFromDisk();
 
   const app = express();
@@ -774,10 +950,11 @@ async function startServer() {
       configured: mode !== 'unconfigured',
       mode,
       usernameHint: getUsernameHint(),
+      cloudSynced: claimedCredential?.source === 'cloud_firestore',
     });
   });
 
-  app.post('/api/auth/setup', (req: Request, res: Response) => {
+  app.post('/api/auth/setup', async (req: Request, res: Response) => {
     const clientKey = req.ip || 'unknown';
     if (!checkRateLimit(`setup:${clientKey}`)) {
       res.status(429).json({
@@ -802,8 +979,11 @@ async function startServer() {
     }
 
     const username = rawUsername.trim();
-    if (username.length < 3 || username.length > 64) {
-      res.status(400).json({ error: 'Username harus terdiri dari 3–64 karakter.' });
+    if (!/^[a-zA-Z0-9_.\-]{3,64}$/.test(username)) {
+      res.status(400).json({
+        error:
+          'Username harus 3–64 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).',
+      });
       return;
     }
     if (rawPassword.length < 8 || rawPassword.length > 128) {
@@ -811,9 +991,19 @@ async function startServer() {
       return;
     }
 
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = hashPasswordScrypt(rawPassword, salt);
-    claimedCredential = { username, salt, hash };
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const iterations = 100_000;
+    const hashHex = hashPasswordPbkdf2Hex(rawPassword, saltHex, iterations);
+    claimedCredential = {
+      username,
+      salt: saltHex,
+      hashHex,
+      algorithm: 'pbkdf2_sha256',
+      iterations,
+      source: 'claimed',
+      updatedAt: new Date().toISOString(),
+    };
+    await persistAuthCredentialToDisk(claimedCredential);
 
     clearRateLimit(`setup:${clientKey}`);
     const token = createSignedToken(username);
@@ -874,20 +1064,106 @@ async function startServer() {
     }
 
     if (claimedCredential) {
-      const actualHash = hashPasswordScrypt(rawPassword, claimedCredential.salt);
       const userOk = safeStringEqual(username, claimedCredential.username);
-      const passOk = crypto.timingSafeEqual(actualHash, claimedCredential.hash);
+      const passOk = verifyStoredCredential(rawPassword, claimedCredential);
       if (!userOk || !passOk) {
         res.status(401).json({ error: 'Username atau password salah.' });
         return;
       }
       clearRateLimit(`login:${clientKey}`);
       const token = createSignedToken(claimedCredential.username);
-      res.json({ token, username: claimedCredential.username, mode: 'claimed' });
+      res.json({
+        token,
+        username: claimedCredential.username,
+        mode: 'claimed',
+        cloudSynced: claimedCredential.source === 'cloud_firestore',
+      });
       return;
     }
 
     res.status(401).json({ error: 'Autentikasi tidak tersedia.' });
+  });
+
+  app.get('/api/auth/pending-cloud-sync', (req: Request, res: Response) => {
+    const verified = verifyBearerToken(req.headers.authorization);
+    if (!verified) {
+      res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir.' });
+      return;
+    }
+    if (!claimedCredential || claimedCredential.algorithm !== 'pbkdf2_sha256') {
+      res.json({ hasCredential: false });
+      return;
+    }
+    res.json({
+      hasCredential: true,
+      username: claimedCredential.username,
+      passwordSalt: claimedCredential.salt,
+      passwordHash: claimedCredential.hashHex,
+      hashAlgorithm: claimedCredential.algorithm,
+      iterations: claimedCredential.iterations ?? 100_000,
+      source: claimedCredential.source,
+    });
+  });
+
+  app.post('/api/auth/sync-cloud-credential', async (req: Request, res: Response) => {
+    const bearerSession = verifyBearerToken(req.headers.authorization);
+    const rawFirebaseIdToken =
+      typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken : '';
+    const verifiedFb = rawFirebaseIdToken
+      ? await verifyFirebaseIdToken(rawFirebaseIdToken)
+      : null;
+
+    const isAdminFb = Boolean(verifiedFb && verifiedFb.email === ADMIN_EMAIL);
+    const isAllowedInitialBootstrap = Boolean(verifiedFb && !claimedCredential);
+    if (!bearerSession && !isAdminFb && !isAllowedInitialBootstrap) {
+      res.status(401).json({
+        error: 'Diperlukan sesi login aktif atau akun Google Admin terverifikasi untuk sinkronisasi kredensial.',
+      });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const passwordSalt =
+      typeof req.body?.passwordSalt === 'string' ? req.body.passwordSalt.trim().toLowerCase() : '';
+    const passwordHash =
+      typeof req.body?.passwordHash === 'string' ? req.body.passwordHash.trim().toLowerCase() : '';
+    const hashAlgorithm = req.body?.hashAlgorithm;
+    const iterations =
+      typeof req.body?.iterations === 'number' && Number.isFinite(req.body.iterations)
+        ? Math.round(req.body.iterations)
+        : 100_000;
+
+    if (
+      !/^[a-zA-Z0-9_.\-]{3,64}$/.test(username) ||
+      !/^[a-f0-9]{16,128}$/.test(passwordSalt) ||
+      passwordSalt.length % 2 !== 0 ||
+      !/^[a-f0-9]{32,256}$/.test(passwordHash) ||
+      passwordHash.length % 2 !== 0 ||
+      hashAlgorithm !== 'pbkdf2_sha256' ||
+      iterations < 100_000 ||
+      iterations > 600_000
+    ) {
+      res.status(400).json({ error: 'Payload kredensial hash tidak valid.' });
+      return;
+    }
+
+    claimedCredential = {
+      username,
+      salt: passwordSalt,
+      hashHex: passwordHash,
+      algorithm: 'pbkdf2_sha256',
+      iterations,
+      source: 'cloud_firestore',
+      updatedAt: new Date().toISOString(),
+    };
+    await persistAuthCredentialToDisk(claimedCredential);
+
+    res.json({
+      ok: true,
+      username,
+      mode: getAuthMode(),
+      cloudSynced: true,
+    });
   });
 
   app.get('/api/auth/me', (req: Request, res: Response) => {

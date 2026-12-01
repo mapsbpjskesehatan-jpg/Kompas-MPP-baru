@@ -5,6 +5,7 @@ import {
   Building2,
   Calendar,
   ExternalLink,
+  KeyRound,
   Layers,
   LayoutDashboard,
   LogOut,
@@ -59,9 +60,13 @@ import {
   deleteColumnMappingFromFirestore,
   deleteManualEntry,
   loadWorkspaceFromFirestore,
+  MppAuthCredentialDoc,
   MppManualEntryDoc,
   MppManualEntryInput,
+  saveAuthCredentialToFirestore,
   saveColumnMappingToFirestore,
+  savePrehashedAuthCredentialToFirestore,
+  subscribeAuthCredential,
   subscribeColumnMappings,
   subscribeManualEntries,
   syncSpreadsheetToFirestore,
@@ -80,6 +85,7 @@ import {
 import { DataTableView } from './components/DataTableView';
 import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { ManualEntryModal } from './components/ManualEntryModal';
+import { AuthCredentialModal } from './components/AuthCredentialModal';
 
 type ViewTab = 'overview' | 'wilayah' | 'table';
 
@@ -154,7 +160,9 @@ export default function App() {
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isManualEntryModalOpen, setIsManualEntryModalOpen] = useState<boolean>(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
   const [manualEntries, setManualEntries] = useState<MppManualEntryDoc[]>([]);
+  const [cloudCredential, setCloudCredential] = useState<MppAuthCredentialDoc | null>(null);
   const [firestoreMappingsByKey, setFirestoreMappingsByKey] = useState<
     Record<string, Partial<ColumnMapping>>
   >({});
@@ -206,11 +214,13 @@ export default function App() {
   }, []);
 
   const hasFirestoreEntriesSnapshotRef = useRef<boolean>(false);
+  const didBootstrapCloudCredRef = useRef<boolean>(false);
 
   // Attach Firestore real-time listeners & upsert profile when Firebase user is verified
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
       hasFirestoreEntriesSnapshotRef.current = false;
+      didBootstrapCloudCredRef.current = false;
       return;
     }
 
@@ -222,10 +232,73 @@ export default function App() {
     const unsubMappings = subscribeColumnMappings(firebaseUser, (maps) => {
       setFirestoreMappingsByKey(maps);
     });
+    const unsubAuthCred = subscribeAuthCredential(firebaseUser, (cred) => {
+      setCloudCredential(cred);
+      if (cred) {
+        didBootstrapCloudCredRef.current = true;
+        void (async () => {
+          try {
+            const idToken = await firebaseUser.getIdToken();
+            const authToken = singleAuthTokenRef.current;
+            await fetch('/api/auth/sync-cloud-credential', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+              },
+              body: JSON.stringify({
+                firebaseIdToken: idToken,
+                username: cred.username,
+                passwordSalt: cred.passwordSalt,
+                passwordHash: cred.passwordHash,
+                hashAlgorithm: cred.hashAlgorithm,
+                iterations: cred.iterations,
+              }),
+            });
+          } catch {
+            // Non-blocking credential sync
+          }
+        })();
+      } else if (!didBootstrapCloudCredRef.current && singleAuthTokenRef.current) {
+        didBootstrapCloudCredRef.current = true;
+        void (async () => {
+          try {
+            const res = await fetch('/api/auth/pending-cloud-sync', {
+              headers: { Authorization: `Bearer ${singleAuthTokenRef.current}` },
+              cache: 'no-store',
+            });
+            if (!res.ok) return;
+            const pending = (await res.json()) as {
+              hasCredential?: boolean;
+              username?: string;
+              passwordSalt?: string;
+              passwordHash?: string;
+              iterations?: number;
+            };
+            if (
+              pending.hasCredential &&
+              pending.username &&
+              pending.passwordSalt &&
+              pending.passwordHash
+            ) {
+              await savePrehashedAuthCredentialToFirestore(firebaseUser, {
+                username: pending.username,
+                passwordSalt: pending.passwordSalt,
+                passwordHash: pending.passwordHash,
+                iterations: pending.iterations,
+              });
+            }
+          } catch {
+            // Non-blocking initial credential bootstrap to Firestore
+          }
+        })();
+      }
+    });
 
     return () => {
       unsubEntries();
       unsubMappings();
+      unsubAuthCred();
     };
   }, [firebaseUser]);
 
@@ -1194,11 +1267,14 @@ export default function App() {
     oauthDirectReadableRef.current = false;
     hasServerDataRef.current = false;
     hasFirestoreEntriesSnapshotRef.current = false;
+    didBootstrapCloudCredRef.current = false;
     setSyncSourceMode(null);
     setServerValuesByTitle({});
     setUser(null);
     setFirebaseUser(null);
     setManualEntries([]);
+    setCloudCredential(null);
+    setIsAuthModalOpen(false);
     setFirestoreMappingsByKey({});
     setNeedsAuth(true);
     setActiveFile(null);
@@ -1823,11 +1899,53 @@ export default function App() {
     await connectPublicSpreadsheetLink(spreadsheetId);
   };
 
+  const handleGoogleSignInForLoginScreen = async (): Promise<User | null> => {
+    const result = await googleSignIn();
+    setUser(result.user);
+    setFirebaseUser(result.user);
+    setNeedsAuth(false);
+    return result.user;
+  };
+
+  const handleSaveCloudCredential = async (nextUsername: string, nextPassword: string) => {
+    if (!firebaseUser || !firebaseUser.emailVerified) {
+      throw new Error(
+        'Akun Google terverifikasi diperlukan untuk menyimpan kredensial ke Cloud Firestore.'
+      );
+    }
+    const saved = await saveAuthCredentialToFirestore(firebaseUser, nextUsername, nextPassword);
+    setCloudCredential(saved);
+    const idToken = await firebaseUser.getIdToken();
+    const syncRes = await fetch('/api/auth/sync-cloud-credential', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(singleAuth?.token ? { Authorization: `Bearer ${singleAuth.token}` } : {}),
+      },
+      body: JSON.stringify({
+        firebaseIdToken: idToken,
+        username: saved.username,
+        passwordSalt: saved.passwordSalt,
+        passwordHash: saved.passwordHash,
+        hashAlgorithm: saved.hashAlgorithm,
+        iterations: saved.iterations,
+      }),
+    });
+    if (!syncRes.ok) {
+      throw new Error(
+        'Kredensial tersimpan di Cloud Firestore, tetapi gagal disinkronkan ke sesi server.'
+      );
+    }
+    setSingleAuth((prev) => (prev ? { ...prev, username: saved.username } : prev));
+  };
+
   // Single-Login Gate
   if (!singleAuth) {
     return (
       <SingleLoginScreen
         onLoginSuccess={(session) => setSingleAuth(session)}
+        firebaseUser={firebaseUser}
+        onGoogleSyncRequest={handleGoogleSignInForLoginScreen}
       />
     );
   }
@@ -2024,26 +2142,36 @@ export default function App() {
             </label>
           </div>
 
-          <div className="flex items-center gap-2 pt-1">
+          <div className="space-y-2 pt-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsMappingModalOpen(true)}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-teal-300" />
+                Sumber &amp; Kolom
+              </button>
+              {spreadsheetUrl && (
+                <a
+                  href={spreadsheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Buka Spreadsheet di Tab Baru"
+                  className="p-1.5 text-slate-200 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 hover:text-white transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
             <button
               type="button"
-              onClick={() => setIsMappingModalOpen(true)}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 transition-colors cursor-pointer whitespace-nowrap"
+              onClick={() => setIsAuthModalOpen(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <SlidersHorizontal className="w-3.5 h-3.5 text-teal-300" />
-              Sumber &amp; Kolom
+              <KeyRound className="w-3.5 h-3.5 text-amber-300" />
+              Akun Login (Cloud)
             </button>
-            {spreadsheetUrl && (
-              <a
-                href={spreadsheetUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Buka Spreadsheet di Tab Baru"
-                className="p-1.5 text-slate-200 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 hover:text-white transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
           </div>
 
           <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
@@ -2945,6 +3073,17 @@ export default function App() {
         onCreateEntry={handleCreateManualEntry}
         onUpdateEntry={handleUpdateManualEntry}
         onDeleteEntry={handleDeleteManualEntry}
+      />
+
+      {/* Single Login Cloud Credential Modal */}
+      <AuthCredentialModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        cloudCredential={cloudCredential}
+        currentUsername={singleAuth.username}
+        isFirebaseAuthenticated={Boolean(firebaseUser?.emailVerified)}
+        onRequireGoogleAuth={() => void handleLogin()}
+        onSaveCredential={handleSaveCloudCredential}
       />
     </div>
   );

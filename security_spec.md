@@ -8,9 +8,10 @@
 5. **List Query Cost & Scope Guard**: `allow list` never invokes `get()` or `exists()` and strictly evaluates `existing().ownerUid == request.auth.uid || isBootstrappedAdmin()`.
 6. **Terminal State Locking**: On `MppManualEntry`, once `status == 'archived'`, non-admin users cannot perform further updates.
 7. **Temporal & Volumetric Bounds**: All `createdAt` / `updatedAt` timestamps must equal `request.time`. All IDs match `^[a-zA-Z0-9_\-]+$` (<= 128 chars), strings have explicit `.size()` bounds, and chunk row arrays are bounded (`<= 150`).
+8. **Hashed Credential Storage**: `MppAuthCredential` only stores salted PBKDF2-SHA256 digests (`passwordSalt`, `passwordHash`, `iterations >= 100000`), never plaintext passwords, disables `list` queries (`allow list: if false`), and restricts `get`/`create`/`update`/`delete` strictly to the verified workspace owner or bootstrapped admin.
 
 ## 2. The "Dirty Dozen" Attack Payloads
-1. **Unauthenticated Read/Write**: `request.auth == null` reading `/mpp_workspaces/kompas_mpp_default` -> `PERMISSION_DENIED`.
+1. **Unauthenticated Read/Write**: `request.auth == null` reading `/mpp_workspaces/kompas_mpp_default` or `/mpp_workspaces/kompas_mpp_default/auth_credentials/single_login` -> `PERMISSION_DENIED`.
 2. **Unverified Email Spoof**: `request.auth.token.email == 'maps.bpjskesehatan@gmail.com'` with `email_verified: false` -> `PERMISSION_DENIED`.
 3. **PII Cross-User Read**: User B (`uid_b`) reading `/users/uid_a` -> `PERMISSION_DENIED`.
 4. **Self-Assigned Admin Escalation**: User B creating `/admins/uid_b` with `{ role: 'admin' }` -> `PERMISSION_DENIED`.
@@ -20,5 +21,5 @@
 8. **ID Poisoning**: Creating `/mpp_workspaces/kompas_mpp_default/entries/../../etc` or a 1,500-char doc ID -> `PERMISSION_DENIED` (`isValidId` fails).
 9. **Client Timestamp Tampering**: Creating `MppManualEntry` with `createdAt: Timestamp(2020-01-01)` instead of `request.time` -> `PERMISSION_DENIED`.
 10. **Immutable Owner Tampering on Update**: Updating `MppManualEntry` to change `ownerUid` or `createdAt` -> `PERMISSION_DENIED`.
-11. **Value Poisoning on Update**: Updating `MppManualEntry` `jumlahTransaksi` to a string or negative number, or `statusPetugas` to `'Invalid'` -> `PERMISSION_DENIED`.
+11. **Value Poisoning on Update**: Updating `MppManualEntry` `jumlahTransaksi` to a string or negative number, or `MppAuthCredential` with weak `iterations < 100000` or non-hex hash -> `PERMISSION_DENIED`.
 12. **Terminal State Bypass**: Non-admin updating an `MppManualEntry` whose existing `status == 'archived'` -> `PERMISSION_DENIED`.

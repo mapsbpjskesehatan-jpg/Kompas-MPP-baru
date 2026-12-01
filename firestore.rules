@@ -222,6 +222,36 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMppAuthCredential(data, workspaceId, credId) {
+      return data.keys().hasAll([
+          'credId', 'workspaceId', 'ownerUid', 'username', 'passwordSalt',
+          'passwordHash', 'hashAlgorithm', 'iterations', 'status', 'updatedByEmail',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'credId', 'workspaceId', 'ownerUid', 'username', 'passwordSalt',
+          'passwordHash', 'hashAlgorithm', 'iterations', 'status', 'updatedByEmail',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.credId)
+        && data.credId == credId
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerUid)
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 64
+        && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.passwordSalt is string && data.passwordSalt.size() >= 16 && data.passwordSalt.size() <= 128
+        && data.passwordSalt.matches('^[a-fA-F0-9]+$')
+        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 256
+        && data.passwordHash.matches('^[a-fA-F0-9]+$')
+        && data.hashAlgorithm == 'pbkdf2_sha256'
+        && data.iterations is int && data.iterations >= 100000 && data.iterations <= 600000
+        && data.status == 'active'
+        && data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // ========================================================================
     // Collection Rules
     // ========================================================================
@@ -413,6 +443,33 @@ service cloud.firestore {
             )
           );
         allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(entryId)
+          && isWorkspaceReadable(workspaceId);
+      }
+
+      // Hashed Single Login Credentials Subcollection (No plaintext, No list)
+      match /auth_credentials/{credId} {
+        allow get: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(credId)
+          && isWorkspaceReadable(workspaceId);
+        allow list: if false;
+        allow create: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(credId)
+          && isValidMppAuthCredential(incoming(), workspaceId, credId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceReadable(workspaceId);
+        allow update: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(credId)
+          && isValidMppAuthCredential(incoming(), workspaceId, credId)
+          && isWorkspaceReadable(workspaceId)
+          && incoming().credId == existing().credId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'username', 'passwordSalt', 'passwordHash', 'hashAlgorithm',
+            'iterations', 'updatedByEmail', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(credId)
           && isWorkspaceReadable(workspaceId);
       }
     }

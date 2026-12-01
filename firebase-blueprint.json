@@ -423,6 +423,86 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "MppAuthCredential": {
+      "title": "MPP Auth Credential",
+      "description": "Salted PBKDF2-SHA256 hashed Single Login username and password stored in Cloud Firestore (never plaintext).",
+      "type": "object",
+      "properties": {
+        "credId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_.\\-]+$"
+        },
+        "passwordSalt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 256,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "hashAlgorithm": {
+          "type": "string",
+          "enum": ["pbkdf2_sha256"]
+        },
+        "iterations": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active"]
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "credId",
+        "workspaceId",
+        "ownerUid",
+        "username",
+        "passwordSalt",
+        "passwordHash",
+        "hashAlgorithm",
+        "iterations",
+        "status",
+        "updatedByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -453,6 +533,10 @@
     "/mpp_workspaces/{workspaceId}/entries/{entryId}": {
       "schema": { "$ref": "#/entities/MppManualEntry" },
       "description": "Manual MPP unit, officer, PKS, and transaction entries inputted in the dashboard."
+    },
+    "/mpp_workspaces/{workspaceId}/auth_credentials/{credId}": {
+      "schema": { "$ref": "#/entities/MppAuthCredential" },
+      "description": "Salted PBKDF2-SHA256 hashed Single Login username and password credential per workspace."
     }
   }
 }

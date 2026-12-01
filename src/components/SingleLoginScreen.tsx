@@ -1,16 +1,25 @@
-import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, KeyRound, Lock, ShieldCheck, User } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { User as FirebaseUser } from 'firebase/auth';
+import { Cloud, Eye, EyeOff, KeyRound, Lock, ShieldCheck, User } from 'lucide-react';
+import {
+  loadAuthCredentialFromFirestore,
+  saveAuthCredentialToFirestore,
+} from '../lib/firestoreSyncService';
 
 const KOMPAS_MPP_LOGO = '/assets/aistudio/Logo_KOMPAS_MPP_BPJS_Kesehatan_1534f40d.png';
 
 interface SingleLoginScreenProps {
   onLoginSuccess: (session: { token: string; username: string }) => void;
+  firebaseUser?: FirebaseUser | null;
+  onGoogleSyncRequest?: () => Promise<FirebaseUser | null>;
 }
 
 type AuthStatusMode = 'loading' | 'env' | 'claimed' | 'unconfigured';
 
 export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
   onLoginSuccess,
+  firebaseUser = null,
+  onGoogleSyncRequest,
 }) => {
   const [authMode, setAuthMode] = useState<AuthStatusMode>('loading');
   const [username, setUsername] = useState<string>('KompasMPP');
@@ -18,7 +27,43 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
+  const [cloudNote, setCloudNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const hydrateFromCloudFirestore = useCallback(
+    async (fbUser: FirebaseUser): Promise<boolean> => {
+      if (!fbUser.emailVerified) return false;
+      try {
+        const cloudCred = await loadAuthCredentialFromFirestore(fbUser);
+        if (!cloudCred) return false;
+
+        const idToken = await fbUser.getIdToken();
+        const res = await fetch('/api/auth/sync-cloud-credential', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            firebaseIdToken: idToken,
+            username: cloudCred.username,
+            passwordSalt: cloudCred.passwordSalt,
+            passwordHash: cloudCred.passwordHash,
+            hashAlgorithm: cloudCred.hashAlgorithm,
+            iterations: cloudCred.iterations,
+          }),
+        });
+        if (!res.ok) return false;
+        setAuthMode('claimed');
+        setUsername(cloudCred.username);
+        setCloudNote(
+          `Kredensial "${cloudCred.username}" berhasil disinkronkan dari Cloud Firestore.`
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let active = true;
@@ -31,9 +76,13 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
           usernameHint?: string;
         };
         if (!active) return;
-        setAuthMode(data.mode ?? 'unconfigured');
+        const nextMode = data.mode ?? 'unconfigured';
+        setAuthMode(nextMode);
         if (data.usernameHint) {
           setUsername(data.usernameHint);
+        }
+        if (nextMode === 'unconfigured' && firebaseUser?.emailVerified) {
+          await hydrateFromCloudFirestore(firebaseUser);
         }
       } catch {
         if (!active) return;
@@ -43,16 +92,49 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [firebaseUser, hydrateFromCloudFirestore]);
 
   const isSetupMode = authMode === 'unconfigured';
+
+  const handleLoadFromGoogleCloud = async () => {
+    if (!onGoogleSyncRequest) return;
+    setErrorMsg(null);
+    setCloudNote(null);
+    setIsSyncingCloud(true);
+    try {
+      const signedUser = await onGoogleSyncRequest();
+      if (!signedUser || !signedUser.emailVerified) {
+        setErrorMsg('Login Google dibatalkan atau email belum terverifikasi.');
+        return;
+      }
+      const ok = await hydrateFromCloudFirestore(signedUser);
+      if (!ok) {
+        setErrorMsg(
+          'Belum ada username dan password tersimpan di Cloud Firestore untuk akun ini. Silakan isi aktivasi di atas untuk menyimpannya.'
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal memuat kredensial dari Cloud Firestore.'
+      );
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setCloudNote(null);
 
     const trimmedUser = username.trim();
-    if (!trimmedUser || !password) {
+    if (!/^[a-zA-Z0-9_.\-]{3,64}$/.test(trimmedUser)) {
+      setErrorMsg(
+        'Username harus 3–64 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).'
+      );
+      return;
+    }
+    if (!password) {
       setErrorMsg('Username dan password wajib diisi.');
       return;
     }
@@ -93,6 +175,14 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
         }
         setErrorMsg(body.error || 'Gagal masuk. Periksa kembali username dan password.');
         return;
+      }
+
+      if (isSetupMode && firebaseUser?.emailVerified) {
+        try {
+          await saveAuthCredentialToFirestore(firebaseUser, body.username, password);
+        } catch {
+          // Will be retried automatically inside dashboard once authenticated
+        }
       }
 
       onLoginSuccess({
@@ -154,12 +244,12 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
                 <span className="font-semibold text-white">Single Login</span>
               </div>
               <div className="flex items-center justify-between text-slate-200">
-                <span className="text-slate-300">Sumber Data</span>
-                <span className="font-semibold text-white">MPP Semesta</span>
+                <span className="text-slate-300">Penyimpanan Akun</span>
+                <span className="font-semibold text-white">Cloud Firestore</span>
               </div>
               <div className="flex items-center justify-between text-slate-200">
-                <span className="text-slate-300">Keamanan Sesi</span>
-                <span className="font-semibold text-teal-200">Verifikasi Server</span>
+                <span className="text-slate-300">Sumber Data</span>
+                <span className="font-semibold text-white">MPP Semesta</span>
               </div>
             </div>
           </div>
@@ -181,9 +271,16 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
 
             <p className="text-sm text-slate-600 leading-relaxed">
               {isSetupMode
-                ? 'Password akses belum diatur di environment server. Tetapkan password akses untuk akun tunggal sebelum menggunakan dashboard.'
+                ? 'Tetapkan username dan password akses tunggal sebelum menggunakan dashboard. Setelah terhubung ke akun Google, kredensial otomatis disimpan terenkripsi di Cloud Database.'
                 : 'Masukkan username dan password akun tunggal untuk membuka dashboard monitoring KOMPAS MPP.'}
             </p>
+
+            {cloudNote && (
+              <div className="mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-medium flex items-center gap-2">
+                <Cloud className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{cloudNote}</span>
+              </div>
+            )}
 
             {authMode === 'loading' ? (
               <div className="mt-6 space-y-4 animate-pulse">
@@ -293,6 +390,20 @@ export const SingleLoginScreen: React.FC<SingleLoginScreenProps> = ({
                     ? 'Aktifkan & Masuk'
                     : 'Masuk ke Dashboard'}
                 </button>
+
+                {isSetupMode && onGoogleSyncRequest && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCloud}
+                    onClick={() => void handleLoadFromGoogleCloud()}
+                    className="w-full py-2 px-4 text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-teal-700" />
+                    {isSyncingCloud
+                      ? 'Memeriksa Cloud Firestore...'
+                      : 'Muat Username & Password dari Cloud Firestore'}
+                  </button>
+                )}
               </form>
             )}
           </div>

@@ -664,3 +664,260 @@ export async function deleteManualEntry(user: User, entryId: string): Promise<vo
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// ============================================================================
+// Single Login Credentials Persistence (Cloud Firestore, PBKDF2-SHA256)
+// ============================================================================
+
+export const SINGLE_LOGIN_CRED_ID = 'single_login';
+export const PBKDF2_DEFAULT_ITERATIONS = 100_000;
+
+export interface MppAuthCredentialDoc {
+  credId: string;
+  workspaceId: string;
+  ownerUid: string;
+  username: string;
+  passwordSalt: string;
+  passwordHash: string;
+  hashAlgorithm: 'pbkdf2_sha256';
+  iterations: number;
+  status: 'active';
+  updatedByEmail: string;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const clean = hex.trim();
+  const arr = new Uint8Array(new ArrayBuffer(clean.length / 2));
+  for (let i = 0; i < arr.length; i += 1) {
+    arr[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return arr;
+}
+
+export async function hashPasswordPbkdf2(
+  password: string,
+  existingSaltHex?: string,
+  iterations = PBKDF2_DEFAULT_ITERATIONS
+): Promise<{ saltHex: string; hashHex: string; iterations: number }> {
+  const safeIterations = clampInt(iterations, 100_000, 600_000, PBKDF2_DEFAULT_ITERATIONS);
+  let saltBytes: Uint8Array<ArrayBuffer>;
+  let saltHex: string;
+
+  if (existingSaltHex && /^[a-fA-F0-9]{16,128}$/.test(existingSaltHex)) {
+    saltHex = existingSaltHex.toLowerCase();
+    saltBytes = hexToBytes(saltHex);
+  } else {
+    saltBytes = new Uint8Array(new ArrayBuffer(16));
+    crypto.getRandomValues(saltBytes);
+    saltHex = bytesToHex(saltBytes);
+  }
+
+  const encoder = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltBytes,
+      iterations: safeIterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+
+  return {
+    saltHex,
+    hashHex: bytesToHex(new Uint8Array(derivedBits)),
+    iterations: safeIterations,
+  };
+}
+
+function sanitizeLoginUsername(raw: string): string {
+  const trimmed = raw.trim().slice(0, 64);
+  if (!/^[a-zA-Z0-9_.\-]{3,64}$/.test(trimmed)) {
+    throw new Error(
+      'Username harus 3–64 karakter dan hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau tanda hubung (-).'
+    );
+  }
+  return trimmed;
+}
+
+export async function savePrehashedAuthCredentialToFirestore(
+  user: User,
+  payload: {
+    username: string;
+    passwordSalt: string;
+    passwordHash: string;
+    iterations?: number;
+  }
+): Promise<MppAuthCredentialDoc> {
+  if (!user.emailVerified) {
+    throw new Error('Akun Google harus terverifikasi untuk menyimpan kredensial ke Firebase.');
+  }
+
+  const username = sanitizeLoginUsername(payload.username);
+  const passwordSalt = payload.passwordSalt.trim().toLowerCase();
+  const passwordHash = payload.passwordHash.trim().toLowerCase();
+  if (!/^[a-f0-9]{16,128}$/.test(passwordSalt) || !/^[a-f0-9]{32,256}$/.test(passwordHash)) {
+    throw new Error('Format hash kredensial tidak valid.');
+  }
+
+  const iterations = clampInt(
+    payload.iterations ?? PBKDF2_DEFAULT_ITERATIONS,
+    100_000,
+    600_000,
+    PBKDF2_DEFAULT_ITERATIONS
+  );
+
+  const workspaceId = await ensureWorkspaceExists(user);
+  const credId = SINGLE_LOGIN_CRED_ID;
+  const ownerUid = sanitizeFirestoreId(user.uid);
+  const updatedByEmail = clampString(user.email || `${ownerUid}@users.local`, 254);
+  const path = `mpp_workspaces/${workspaceId}/auth_credentials/${credId}`;
+  const ref = doc(db, 'mpp_workspaces', workspaceId, 'auth_credentials', credId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        credId,
+        workspaceId,
+        ownerUid,
+        username,
+        passwordSalt,
+        passwordHash,
+        hashAlgorithm: 'pbkdf2_sha256',
+        iterations,
+        status: 'active',
+        updatedByEmail,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        username,
+        passwordSalt,
+        passwordHash,
+        hashAlgorithm: 'pbkdf2_sha256',
+        iterations,
+        updatedByEmail,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return {
+      credId,
+      workspaceId,
+      ownerUid,
+      username,
+      passwordSalt,
+      passwordHash,
+      hashAlgorithm: 'pbkdf2_sha256',
+      iterations,
+      status: 'active',
+      updatedByEmail,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveAuthCredentialToFirestore(
+  user: User,
+  username: string,
+  password: string
+): Promise<MppAuthCredentialDoc> {
+  if (!user.emailVerified) {
+    throw new Error('Akun Google harus terverifikasi untuk menyimpan kredensial ke Firebase.');
+  }
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+    throw new Error('Password harus terdiri dari 8–128 karakter.');
+  }
+  const cleanUsername = sanitizeLoginUsername(username);
+  const hashed = await hashPasswordPbkdf2(password);
+  return await savePrehashedAuthCredentialToFirestore(user, {
+    username: cleanUsername,
+    passwordSalt: hashed.saltHex,
+    passwordHash: hashed.hashHex,
+    iterations: hashed.iterations,
+  });
+}
+
+function parseAuthCredentialSnap(
+  data: Record<string, unknown>,
+  workspaceId: string
+): MppAuthCredentialDoc | null {
+  const username = typeof data.username === 'string' ? data.username : '';
+  const passwordSalt = typeof data.passwordSalt === 'string' ? data.passwordSalt : '';
+  const passwordHash = typeof data.passwordHash === 'string' ? data.passwordHash : '';
+  const iterations = Number(data.iterations ?? PBKDF2_DEFAULT_ITERATIONS);
+  if (!username || !passwordSalt || !passwordHash || data.hashAlgorithm !== 'pbkdf2_sha256') {
+    return null;
+  }
+  return {
+    credId: String(data.credId || SINGLE_LOGIN_CRED_ID),
+    workspaceId: String(data.workspaceId || workspaceId),
+    ownerUid: String(data.ownerUid || ''),
+    username,
+    passwordSalt,
+    passwordHash,
+    hashAlgorithm: 'pbkdf2_sha256',
+    iterations,
+    status: 'active',
+    updatedByEmail: String(data.updatedByEmail || ''),
+  };
+}
+
+export async function loadAuthCredentialFromFirestore(
+  user: User
+): Promise<MppAuthCredentialDoc | null> {
+  if (!user.emailVerified) return null;
+  const workspaceId = getWorkspaceIdForUser(user);
+  const path = `mpp_workspaces/${workspaceId}/auth_credentials/${SINGLE_LOGIN_CRED_ID}`;
+  const ref = doc(db, 'mpp_workspaces', workspaceId, 'auth_credentials', SINGLE_LOGIN_CRED_ID);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    return parseAuthCredentialSnap(snap.data(), workspaceId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export function subscribeAuthCredential(
+  user: User,
+  onData: (cred: MppAuthCredentialDoc | null) => void
+): () => void {
+  const workspaceId = getWorkspaceIdForUser(user);
+  const path = `mpp_workspaces/${workspaceId}/auth_credentials/${SINGLE_LOGIN_CRED_ID}`;
+  const ref = doc(db, 'mpp_workspaces', workspaceId, 'auth_credentials', SINGLE_LOGIN_CRED_ID);
+
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(parseAuthCredentialSnap(snap.data(), workspaceId));
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
+}
+
