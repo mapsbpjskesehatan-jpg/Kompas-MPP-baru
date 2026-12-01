@@ -1,0 +1,420 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ========================================================================
+    // Global Hardened Primitives
+    // ========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'maps.bpjskesehatan@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isWorkspaceReadable(workspaceId) {
+      return exists(/databases/$(database)/documents/mpp_workspaces/$(workspaceId)) && (
+        isAdmin() ||
+        get(/databases/$(database)/documents/mpp_workspaces/$(workspaceId)).data.ownerUid == request.auth.uid
+      );
+    }
+
+    // ========================================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // ========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == adminUid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.role == 'admin'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMppWorkspace(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId', 'ownerUid', 'spreadsheetId', 'title',
+          'webViewLink', 'syncedByLabel', 'sheetTabsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId', 'ownerUid', 'spreadsheetId', 'title',
+          'webViewLink', 'modifiedTime', 'syncedByLabel', 'sheetTabsCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerUid)
+        && isValidId(data.spreadsheetId)
+        && data.spreadsheetId.size() >= 10
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.webViewLink is string && data.webViewLink.size() <= 500
+        && (!('modifiedTime' in data) || (data.modifiedTime is string && data.modifiedTime.size() <= 64))
+        && data.syncedByLabel is string && data.syncedByLabel.size() <= 120
+        && data.sheetTabsCount is int && data.sheetTabsCount >= 0 && data.sheetTabsCount <= 200
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMppSheetTab(data, workspaceId, sheetDocId) {
+      return data.keys().hasAll([
+          'sheetDocId', 'workspaceId', 'ownerUid', 'sheetId',
+          'title', 'index', 'kind', 'rowCount', 'chunkCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sheetDocId', 'workspaceId', 'ownerUid', 'sheetId',
+          'title', 'index', 'kind', 'monthOrder', 'rowCount', 'chunkCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sheetDocId)
+        && data.sheetDocId == sheetDocId
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerUid)
+        && data.sheetId is int && data.sheetId >= 0
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 150
+        && data.index is int && data.index >= 0 && data.index <= 500
+        && data.kind in ['rekapitulasi', 'month', 'other']
+        && (!('monthOrder' in data) || (data.monthOrder is int && data.monthOrder >= 0 && data.monthOrder <= 300000))
+        && data.rowCount is int && data.rowCount >= 0 && data.rowCount <= 50000
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChunkRows(rows) {
+      return rows is list && rows.size() <= 150 && (
+        rows.size() == 0 || (
+          rows[0] is map
+          && rows[0].keys().hasOnly(['c'])
+          && rows[0].c is list
+          && rows[0].c.size() <= 120
+        )
+      );
+    }
+
+    function isValidMppSheetChunk(data, workspaceId, sheetDocId, chunkId) {
+      return data.keys().hasAll([
+          'chunkId', 'workspaceId', 'sheetDocId', 'ownerUid',
+          'chunkIndex', 'rows', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'chunkId', 'workspaceId', 'sheetDocId', 'ownerUid',
+          'chunkIndex', 'rows', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.chunkId)
+        && data.chunkId == chunkId
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.sheetDocId)
+        && data.sheetDocId == sheetDocId
+        && isValidId(data.ownerUid)
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 500
+        && isValidChunkRows(data.rows)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOptionalCol(val) {
+      return val == null || (val is int && val >= 0 && val <= 200);
+    }
+
+    function isValidMppColumnMapping(data, workspaceId, mappingId) {
+      return data.keys().hasAll([
+          'mappingId', 'workspaceId', 'ownerUid', 'spreadsheetId',
+          'sheetTitle', 'headerRowIndex', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'mappingId', 'workspaceId', 'ownerUid', 'spreadsheetId', 'sheetTitle',
+          'headerRowIndex', 'wilayahCol', 'mppNameCol', 'mppCountCol', 'transaksiCol',
+          'statusPetugasCol', 'statusPksCol', 'jenisPesertaCol', 'jenisLayananCol',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.mappingId)
+        && data.mappingId == mappingId
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerUid)
+        && isValidId(data.spreadsheetId)
+        && data.spreadsheetId.size() >= 10
+        && data.sheetTitle is string && data.sheetTitle.size() >= 1 && data.sheetTitle.size() <= 150
+        && data.headerRowIndex is int && data.headerRowIndex >= 0 && data.headerRowIndex <= 100
+        && (!('wilayahCol' in data) || isValidOptionalCol(data.wilayahCol))
+        && (!('mppNameCol' in data) || isValidOptionalCol(data.mppNameCol))
+        && (!('mppCountCol' in data) || isValidOptionalCol(data.mppCountCol))
+        && (!('transaksiCol' in data) || isValidOptionalCol(data.transaksiCol))
+        && (!('statusPetugasCol' in data) || isValidOptionalCol(data.statusPetugasCol))
+        && (!('statusPksCol' in data) || isValidOptionalCol(data.statusPksCol))
+        && (!('jenisPesertaCol' in data) || isValidOptionalCol(data.jenisPesertaCol))
+        && (!('jenisLayananCol' in data) || isValidOptionalCol(data.jenisLayananCol))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMppManualEntry(data, workspaceId, entryId) {
+      return data.keys().hasAll([
+          'entryId', 'workspaceId', 'ownerUid', 'sheetTitle', 'wilayahKerja',
+          'namaMpp', 'statusPetugas', 'statusPks', 'jumlahTransaksi',
+          'jenisPeserta', 'jenisLayanan', 'catatan', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'entryId', 'workspaceId', 'ownerUid', 'sheetTitle', 'wilayahKerja',
+          'namaMpp', 'statusPetugas', 'statusPks', 'jumlahTransaksi',
+          'jenisPeserta', 'jenisLayanan', 'catatan', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.entryId)
+        && data.entryId == entryId
+        && isValidId(data.workspaceId)
+        && data.workspaceId == workspaceId
+        && isValidId(data.ownerUid)
+        && data.sheetTitle is string && data.sheetTitle.size() >= 1 && data.sheetTitle.size() <= 150
+        && data.wilayahKerja is string && data.wilayahKerja.size() >= 1 && data.wilayahKerja.size() <= 160
+        && data.namaMpp is string && data.namaMpp.size() >= 1 && data.namaMpp.size() <= 200
+        && data.statusPetugas in ['Onsite', 'Tidak Ada']
+        && data.statusPks in ['Ada PKS', 'Tidak Ada PKS', 'Progress PKS']
+        && data.jumlahTransaksi is int && data.jumlahTransaksi >= 0 && data.jumlahTransaksi <= 10000000
+        && data.jenisPeserta is string && data.jenisPeserta.size() >= 1 && data.jenisPeserta.size() <= 100
+        && data.jenisLayanan is string && data.jenisLayanan.size() >= 1 && data.jenisLayanan.size() <= 120
+        && data.catatan is string && data.catatan.size() <= 500
+        && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ========================================================================
+    // Collection Rules
+    // ========================================================================
+
+    // Private User Profiles (Strict PII Isolation)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isVerifiedUser() && (
+        existing().uid == request.auth.uid || isBootstrappedAdmin()
+      );
+      allow create: if isSignedIn() && isVerifiedUser() && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isVerifiedUser() && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (isOwner(userId) || isAdmin())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Trusted Admin Registry
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isBootstrappedAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() && isValidId(adminUid)
+        && isValidAdminUser(incoming(), adminUid)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid);
+    }
+
+    // Connected Spreadsheet Workspaces
+    match /mpp_workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && isVerifiedUser() && (
+        existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+      );
+      allow create: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId)
+        && isValidMppWorkspace(incoming(), workspaceId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId)
+        && isValidMppWorkspace(incoming(), workspaceId)
+        && (existing().ownerUid == request.auth.uid || isAdmin())
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'spreadsheetId', 'title', 'webViewLink', 'modifiedTime',
+          'syncedByLabel', 'sheetTabsCount', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+
+      // Sheet Tabs Subcollection
+      match /sheets/{sheetDocId} {
+        allow get: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(sheetDocId)
+          && isWorkspaceReadable(workspaceId);
+        allow list: if isSignedIn() && isVerifiedUser() && (
+          existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+        );
+        allow create: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(sheetDocId)
+          && isValidMppSheetTab(incoming(), workspaceId, sheetDocId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceReadable(workspaceId);
+        allow update: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(sheetDocId)
+          && isValidMppSheetTab(incoming(), workspaceId, sheetDocId)
+          && isWorkspaceReadable(workspaceId)
+          && incoming().sheetDocId == existing().sheetDocId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'sheetId', 'title', 'index', 'kind', 'monthOrder', 'rowCount', 'chunkCount', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(sheetDocId)
+          && isWorkspaceReadable(workspaceId);
+
+        // Row Chunks Subcollection
+        match /chunks/{chunkId} {
+          allow get: if isSignedIn() && isVerifiedUser()
+            && isValidId(workspaceId) && isValidId(sheetDocId) && isValidId(chunkId)
+            && isWorkspaceReadable(workspaceId);
+          allow list: if isSignedIn() && isVerifiedUser() && (
+            existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+          );
+          allow create: if isSignedIn() && isVerifiedUser()
+            && isValidId(workspaceId) && isValidId(sheetDocId) && isValidId(chunkId)
+            && isValidMppSheetChunk(incoming(), workspaceId, sheetDocId, chunkId)
+            && incoming().ownerUid == request.auth.uid
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/mpp_workspaces/$(workspaceId)/sheets/$(sheetDocId))
+            && isWorkspaceReadable(workspaceId);
+          allow update: if isSignedIn() && isVerifiedUser()
+            && isValidId(workspaceId) && isValidId(sheetDocId) && isValidId(chunkId)
+            && isValidMppSheetChunk(incoming(), workspaceId, sheetDocId, chunkId)
+            && isWorkspaceReadable(workspaceId)
+            && incoming().chunkId == existing().chunkId
+            && incoming().workspaceId == existing().workspaceId
+            && incoming().sheetDocId == existing().sheetDocId
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['chunkIndex', 'rows', 'updatedAt']);
+          allow delete: if isSignedIn() && isVerifiedUser()
+            && isValidId(workspaceId) && isValidId(sheetDocId) && isValidId(chunkId)
+            && isWorkspaceReadable(workspaceId);
+        }
+      }
+
+      // Column Mappings Subcollection
+      match /mappings/{mappingId} {
+        allow get: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(mappingId)
+          && isWorkspaceReadable(workspaceId);
+        allow list: if isSignedIn() && isVerifiedUser() && (
+          existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+        );
+        allow create: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(mappingId)
+          && isValidMppColumnMapping(incoming(), workspaceId, mappingId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceReadable(workspaceId);
+        allow update: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(mappingId)
+          && isValidMppColumnMapping(incoming(), workspaceId, mappingId)
+          && isWorkspaceReadable(workspaceId)
+          && incoming().mappingId == existing().mappingId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'spreadsheetId', 'sheetTitle', 'headerRowIndex',
+            'wilayahCol', 'mppNameCol', 'mppCountCol', 'transaksiCol',
+            'statusPetugasCol', 'statusPksCol', 'jenisPesertaCol', 'jenisLayananCol', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(mappingId)
+          && isWorkspaceReadable(workspaceId);
+      }
+
+      // Manual Dashboard Entries Subcollection
+      match /entries/{entryId} {
+        allow get: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(entryId)
+          && isWorkspaceReadable(workspaceId);
+        allow list: if isSignedIn() && isVerifiedUser() && (
+          existing().ownerUid == request.auth.uid || isBootstrappedAdmin()
+        );
+        allow create: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(entryId)
+          && isValidMppManualEntry(incoming(), workspaceId, entryId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isWorkspaceReadable(workspaceId);
+        allow update: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(entryId)
+          && isValidMppManualEntry(incoming(), workspaceId, entryId)
+          && isWorkspaceReadable(workspaceId)
+          && incoming().entryId == existing().entryId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() || (
+              existing().status == 'active'
+              && (
+                (incoming().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'sheetTitle', 'wilayahKerja', 'namaMpp', 'statusPetugas', 'statusPks',
+                  'jumlahTransaksi', 'jenisPeserta', 'jenisLayanan', 'catatan', 'updatedAt'
+                ]))
+                || (incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'updatedAt'
+                ]))
+              )
+            )
+          );
+        allow delete: if isSignedIn() && isVerifiedUser() && isValidId(workspaceId) && isValidId(entryId)
+          && isWorkspaceReadable(workspaceId);
+      }
+    }
+  }
+}

@@ -1,0 +1,458 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private authenticated user profile storing user identity and email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Authentication user UID."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254,
+          "description": "Verified user email address (PII)."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "Admin User",
+      "description": "Trusted role document granting database-level admin authorization.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "MppWorkspace": {
+      "title": "MPP Workspace",
+      "description": "Connected Google Spreadsheet workspace metadata for KOMPAS MPP.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "spreadsheetId": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "webViewLink": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "modifiedTime": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "syncedByLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "sheetTabsCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "workspaceId",
+        "ownerUid",
+        "spreadsheetId",
+        "title",
+        "webViewLink",
+        "syncedByLabel",
+        "sheetTabsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MppSheetTab": {
+      "title": "MPP Sheet Tab",
+      "description": "Metadata for an individual tab synced from the MPP Semesta spreadsheet.",
+      "type": "object",
+      "properties": {
+        "sheetDocId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetId": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "index": {
+          "type": "number"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["rekapitulasi", "month", "other"]
+        },
+        "monthOrder": {
+          "type": "number"
+        },
+        "rowCount": {
+          "type": "number"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "sheetDocId",
+        "workspaceId",
+        "ownerUid",
+        "sheetId",
+        "title",
+        "index",
+        "kind",
+        "rowCount",
+        "chunkCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MppSheetChunk": {
+      "title": "MPP Sheet Chunk",
+      "description": "Chunked table rows stored as native Firestore maps to stay under 1MB document limits.",
+      "type": "object",
+      "properties": {
+        "chunkId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetDocId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "array",
+          "description": "Bounded list (<= 150) of row objects { c: string[] }."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "chunkId",
+        "workspaceId",
+        "sheetDocId",
+        "ownerUid",
+        "chunkIndex",
+        "rows",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MppColumnMapping": {
+      "title": "MPP Column Mapping",
+      "description": "User-customized column mapping override for a spreadsheet sheet.",
+      "type": "object",
+      "properties": {
+        "mappingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "spreadsheetId": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "headerRowIndex": {
+          "type": "number"
+        },
+        "wilayahCol": {
+          "type": "number"
+        },
+        "mppNameCol": {
+          "type": "number"
+        },
+        "mppCountCol": {
+          "type": "number"
+        },
+        "transaksiCol": {
+          "type": "number"
+        },
+        "statusPetugasCol": {
+          "type": "number"
+        },
+        "statusPksCol": {
+          "type": "number"
+        },
+        "jenisPesertaCol": {
+          "type": "number"
+        },
+        "jenisLayananCol": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "mappingId",
+        "workspaceId",
+        "ownerUid",
+        "spreadsheetId",
+        "sheetTitle",
+        "headerRowIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MppManualEntry": {
+      "title": "MPP Manual Entry",
+      "description": "Manual MPP unit, officer, PKS, and service transaction record inputted in the dashboard.",
+      "type": "object",
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "wilayahKerja": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "namaMpp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "statusPetugas": {
+          "type": "string",
+          "enum": ["Onsite", "Tidak Ada"]
+        },
+        "statusPks": {
+          "type": "string",
+          "enum": ["Ada PKS", "Tidak Ada PKS", "Progress PKS"]
+        },
+        "jumlahTransaksi": {
+          "type": "number"
+        },
+        "jenisPeserta": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "jenisLayanan": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "catatan": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "entryId",
+        "workspaceId",
+        "ownerUid",
+        "sheetTitle",
+        "wilayahKerja",
+        "namaMpp",
+        "statusPetugas",
+        "statusPks",
+        "jumlahTransaksi",
+        "jenisPeserta",
+        "jenisLayanan",
+        "catatan",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated to the owner and bootstrapped admin."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Database-backed admin authorization records."
+    },
+    "/mpp_workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/MppWorkspace" },
+      "description": "Connected spreadsheet workspaces for KOMPAS MPP."
+    },
+    "/mpp_workspaces/{workspaceId}/sheets/{sheetDocId}": {
+      "schema": { "$ref": "#/entities/MppSheetTab" },
+      "description": "Individual sheet tab metadata synced under a workspace."
+    },
+    "/mpp_workspaces/{workspaceId}/sheets/{sheetDocId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MppSheetChunk" },
+      "description": "Chunked row data belonging to a synced sheet tab."
+    },
+    "/mpp_workspaces/{workspaceId}/mappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/MppColumnMapping" },
+      "description": "Saved column mapping overrides per spreadsheet tab."
+    },
+    "/mpp_workspaces/{workspaceId}/entries/{entryId}": {
+      "schema": { "$ref": "#/entities/MppManualEntry" },
+      "description": "Manual MPP unit, officer, PKS, and transaction entries inputted in the dashboard."
+    }
+  }
+}

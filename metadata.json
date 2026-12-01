@@ -1,0 +1,6 @@
+{
+  "name": "MPP Semesta Dashboard",
+  "description": "Dashboard layanan Mall Pelayanan Publik (MPP) berdasarkan wilayah kerja, jumlah MPP, jumlah transaksi, status petugas, jenis peserta, dan jenis layanan terintegrasi otomatis dengan Google Sheets MPP Semesta.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
