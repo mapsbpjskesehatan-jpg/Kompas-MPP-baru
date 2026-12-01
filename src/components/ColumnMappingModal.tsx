@@ -197,6 +197,25 @@ export const ColumnMappingModal: React.FC<ColumnMappingModalProps> = ({
               </div>
               {linkError && <p className="text-xs text-rose-600 mt-1">{linkError}</p>}
             </div>
+
+            {onConnectGoogle && (
+              <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                  {googleEmail
+                    ? `Google Drive terhubung: ${googleEmail}`
+                    : 'Butuh memilih spreadsheet privat dari Google Drive?'}
+                </span>
+                {!googleEmail && (
+                  <button
+                    type="button"
+                    onClick={onConnectGoogle}
+                    className="font-medium text-teal-700 hover:text-teal-900 cursor-pointer"
+                  >
+                    Hubungkan Google Drive (Opsional)
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <hr className="border-slate-200" />

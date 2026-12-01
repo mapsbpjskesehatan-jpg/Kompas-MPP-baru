@@ -1000,7 +1000,7 @@ export function parseSheetData(
       statusPks: finalStatusPks,
       jenisPeserta: finalJenisPeserta,
       jenisLayanan: finalJenisLayanan,
-      bulan: rawBulan || undefined,
+      bulan: rawBulan || (monthlyOnlyMode ? sheetTitle : undefined),
       pesertaBreakdown,
       layananBreakdown,
       petugasBreakdown,

@@ -10,8 +10,7 @@ interface ManualEntryModalProps {
   availableSheets: string[];
   wilayahOptions: string[];
   entries: MppManualEntryDoc[];
-  isFirebaseAuthenticated: boolean;
-  onRequireGoogleAuth: () => void;
+  isFirebaseAuthenticated?: boolean;
   onCreateEntry: (input: MppManualEntryInput) => Promise<void>;
   onUpdateEntry: (entryId: string, input: MppManualEntryInput) => Promise<void>;
   onDeleteEntry: (entryId: string) => Promise<void>;
@@ -36,8 +35,7 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
   availableSheets,
   wilayahOptions,
   entries,
-  isFirebaseAuthenticated,
-  onRequireGoogleAuth,
+  isFirebaseAuthenticated = false,
   onCreateEntry,
   onUpdateEntry,
   onDeleteEntry,
@@ -61,10 +59,6 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isFirebaseAuthenticated) {
-      onRequireGoogleAuth();
-      return;
-    }
 
     if (!form.wilayahKerja.trim() || !form.namaMpp.trim()) {
       setErrorMsg('Wilayah Kerja dan Nama MPP wajib diisi.');
@@ -83,7 +77,7 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
       setForm(DEFAULT_FORM(activeSheetTitle));
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Gagal menyimpan data ke database Firebase.'
+        err instanceof Error ? err.message : 'Gagal menyimpan data ke server.'
       );
     } finally {
       setSubmitting(false);
@@ -125,7 +119,7 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
               Input Data Operasional MPP
             </h3>
             <p className="text-xs text-teal-100/85 mt-0.5">
-              Seluruh data yang diinput otomatis tersimpan &amp; tersinkron di Cloud Database Firebase
+              Seluruh data yang diinput langsung tampil di dashboard &amp; tersinkronisasi
             </p>
           </div>
           <button
@@ -139,20 +133,6 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
         </div>
 
         <div className="p-6 space-y-6">
-          {!isFirebaseAuthenticated && (
-            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-amber-900">
-                Hubungkan akun Google Anda untuk menyimpan atau memperbarui input data langsung ke Cloud Database Firebase.
-              </p>
-              <button
-                type="button"
-                onClick={onRequireGoogleAuth}
-                className="px-3.5 py-2 text-xs font-semibold text-white bg-gradient-to-r from-teal-700 to-emerald-600 rounded-lg cursor-pointer btn-3d-primary whitespace-nowrap"
-              >
-                Hubungkan Akun Google
-              </button>
-            </div>
-          )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -338,24 +318,28 @@ export const ManualEntryModal: React.FC<ManualEntryModalProps> = ({
               )}
               <button
                 type="submit"
-                disabled={submitting || !isFirebaseAuthenticated}
+                disabled={submitting}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-600 hover:to-emerald-500 disabled:opacity-60 rounded-lg cursor-pointer btn-3d-primary"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {submitting
                   ? 'Menyimpan...'
                   : editingId
-                  ? 'Perbarui di Firebase'
-                  : 'Simpan ke Firebase'}
+                  ? isFirebaseAuthenticated
+                    ? 'Perbarui di Firebase'
+                    : 'Perbarui Data'
+                  : isFirebaseAuthenticated
+                  ? 'Simpan ke Firebase'
+                  : 'Simpan Data'}
               </button>
             </div>
           </form>
 
-          {/* Saved Firestore Entries List */}
+          {/* Saved Entries List */}
           <div className="pt-4 border-t border-slate-200 space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-semibold text-slate-900">
-                Data Input Tersimpan di Firebase ({entries.length})
+                Data Input Manual Tersimpan ({entries.length})
               </h4>
             </div>
 

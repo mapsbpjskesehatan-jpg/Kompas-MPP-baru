@@ -12,209 +12,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
-const RATE_LIMIT_MAX_ATTEMPTS = 15;
 
-// Session signing key from process.env with CSPRNG in-memory fallback
-const SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
-
-interface StoredCredential {
-  username: string;
-  salt: string;
-  hashHex: string;
-  algorithm: 'scrypt' | 'pbkdf2_sha256';
-  iterations?: number;
-  source: 'claimed' | 'cloud_firestore';
-  updatedAt?: string;
-}
-
-interface SessionRecord {
-  username: string;
-  expiresAt: number;
-}
-
-interface RateLimitBucket {
-  count: number;
-  resetAt: number;
-}
-
-// In-memory + hash-only persisted store for Single Login credential (overridden whenever env password is set)
-let claimedCredential: StoredCredential | null = null;
-const activeSessions = new Map<string, SessionRecord>();
-const loginAttempts = new Map<string, RateLimitBucket>();
-
-function safeStringEqual(a: string, b: string): boolean {
-  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
-  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
-function hashPasswordScrypt(password: string, salt: string): Buffer {
-  return crypto.scryptSync(password, salt, 64);
-}
-
-function hashPasswordPbkdf2Hex(
-  password: string,
-  saltHex: string,
-  iterations = 100_000
-): string {
-  return crypto
-    .pbkdf2Sync(
-      Buffer.from(password, 'utf8'),
-      Buffer.from(saltHex, 'hex'),
-      iterations,
-      32,
-      'sha256'
-    )
-    .toString('hex');
-}
-
-function verifyStoredCredential(rawPassword: string, cred: StoredCredential): boolean {
-  if (cred.algorithm === 'pbkdf2_sha256') {
-    const iterations =
-      typeof cred.iterations === 'number' && Number.isFinite(cred.iterations)
-        ? Math.max(100_000, Math.min(600_000, Math.round(cred.iterations)))
-        : 100_000;
-    const actualHex = hashPasswordPbkdf2Hex(rawPassword, cred.salt, iterations);
-    return safeStringEqual(actualHex.toLowerCase(), cred.hashHex.toLowerCase());
-  }
-  const actualBuf = hashPasswordScrypt(rawPassword, cred.salt);
-  const expectedBuf = Buffer.from(cred.hashHex, 'hex');
-  if (actualBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(actualBuf, expectedBuf);
-}
-
-function getEnvCredential(): { username: string; password: string } | null {
-  const envPassword = process.env.APP_LOGIN_PASSWORD;
-  if (!envPassword || envPassword.length === 0) {
-    return null;
-  }
-  const envUsername = process.env.APP_LOGIN_USERNAME?.trim() || 'KompasMPP';
-  return {
-    username: envUsername,
-    password: envPassword,
-  };
-}
-
-function getAuthMode(): 'env' | 'claimed' | 'unconfigured' {
-  if (getEnvCredential()) return 'env';
-  if (claimedCredential) return 'claimed';
-  return 'unconfigured';
-}
-
-function getUsernameHint(): string {
-  const envCred = getEnvCredential();
-  if (envCred) return envCred.username;
-  if (claimedCredential) return claimedCredential.username;
-  return process.env.APP_LOGIN_USERNAME?.trim() || 'KompasMPP';
-}
-
-function createSignedToken(username: string): string {
-  const now = Date.now();
-  const jti = crypto.randomUUID();
-  const expiresAt = now + SESSION_TTL_MS;
-
-  // Prune expired sessions opportunistically
-  for (const [id, rec] of activeSessions.entries()) {
-    if (rec.expiresAt <= now) {
-      activeSessions.delete(id);
-    }
-  }
-  activeSessions.set(jti, { username, expiresAt });
-
-  const payload = Buffer.from(
-    JSON.stringify({
-      sub: username,
-      jti,
-      iat: now,
-      exp: expiresAt,
-    }),
-    'utf8'
-  ).toString('base64url');
-
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-
-  return `${payload}.${sig}`;
-}
-
-function verifyBearerToken(
-  authHeader: string | undefined
-): { username: string; jti: string } | null {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return null;
-  }
-  const token = authHeader.slice(7).trim();
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return null;
-
-  const payloadB64 = token.slice(0, dotIdx);
-  const sigB64 = token.slice(dotIdx + 1);
-  if (!payloadB64 || !sigB64) return null;
-
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payloadB64)
-    .digest('base64url');
-
-  if (!safeStringEqual(sigB64, expectedSig)) {
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(payloadB64, 'base64url').toString('utf8')
-    ) as { sub?: unknown; jti?: unknown; exp?: unknown };
-
-    if (
-      typeof parsed.sub !== 'string' ||
-      typeof parsed.jti !== 'string' ||
-      typeof parsed.exp !== 'number'
-    ) {
-      return null;
-    }
-
-    if (parsed.exp <= Date.now()) {
-      activeSessions.delete(parsed.jti);
-      return null;
-    }
-
-    const session = activeSessions.get(parsed.jti);
-    if (!session || session.expiresAt <= Date.now()) {
-      activeSessions.delete(parsed.jti);
-      return null;
-    }
-
-    return { username: parsed.sub, jti: parsed.jti };
-  } catch {
-    return null;
-  }
-}
-
-function checkRateLimit(clientKey: string): boolean {
-  const now = Date.now();
-  const bucket = loginAttempts.get(clientKey);
-  if (!bucket || bucket.resetAt <= now) {
-    loginAttempts.set(clientKey, {
-      count: 1,
-      resetAt: now + RATE_LIMIT_WINDOW_MS,
-    });
-    return true;
-  }
-  if (bucket.count >= RATE_LIMIT_MAX_ATTEMPTS) {
-    return false;
-  }
-  bucket.count += 1;
-  return true;
-}
-
-function clearRateLimit(clientKey: string): void {
-  loginAttempts.delete(clientKey);
-}
 
 // ============================================================================
 // Cross-User Spreadsheet Sync & Snapshot Store
@@ -256,147 +54,8 @@ interface ServerSpreadsheetSnapshot {
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const SNAPSHOT_FILE = path.resolve(DATA_DIR, 'mpp-snapshot.json');
-const AUTH_CREDENTIAL_FILE = path.resolve(DATA_DIR, 'mpp-auth-credential.json');
-const FIREBASE_CONFIG_FILE = path.resolve(__dirname, 'firebase-applet-config.json');
-const ADMIN_EMAIL = 'maps.bpjskesehatan@gmail.com';
 const LIVE_CACHE_TTL_MS = 15_000;
 const FETCH_TIMEOUT_MS = 15_000;
-
-let firebaseProjectId = '';
-let firebaseCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
-
-async function loadFirebaseProjectId(): Promise<void> {
-  try {
-    const raw = await fs.readFile(FIREBASE_CONFIG_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as { projectId?: unknown };
-    if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
-      firebaseProjectId = parsed.projectId.trim();
-    }
-  } catch {
-    // Non-fatal if config file is missing
-  }
-}
-
-async function fetchGoogleFirebaseCerts(): Promise<Record<string, string>> {
-  if (firebaseCertCache && Date.now() < firebaseCertCache.expiresAt) {
-    return firebaseCertCache.certs;
-  }
-  const res = await fetchWithTimeout(
-    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
-    { headers: { Accept: 'application/json' } }
-  );
-  if (!res.ok) {
-    throw new Error('FIREBASE_CERTS_UNAVAILABLE');
-  }
-  const certs = (await res.json()) as Record<string, string>;
-  const cacheControl = res.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-  const ttlMs = maxAgeMatch ? Math.max(60, parseInt(maxAgeMatch[1], 10)) * 1000 : 3600_000;
-  firebaseCertCache = {
-    certs,
-    expiresAt: Date.now() + ttlMs,
-  };
-  return certs;
-}
-
-async function verifyFirebaseIdToken(
-  idToken: string
-): Promise<{ uid: string; email: string; emailVerified: boolean } | null> {
-  if (!firebaseProjectId || typeof idToken !== 'string') return null;
-  const parts = idToken.trim().split('.');
-  if (parts.length !== 3) return null;
-
-  const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return null;
-
-  try {
-    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-      alg?: string;
-      kid?: string;
-    };
-    if (header.alg !== 'RS256' || !header.kid) return null;
-
-    const certs = await fetchGoogleFirebaseCerts();
-    const certPem = certs[header.kid];
-    if (!certPem) return null;
-
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${headerB64}.${payloadB64}`);
-    verifier.end();
-    const sigValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
-    if (!sigValid) return null;
-
-    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
-      aud?: unknown;
-      iss?: unknown;
-      sub?: unknown;
-      exp?: unknown;
-      iat?: unknown;
-      email?: unknown;
-      email_verified?: unknown;
-    };
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (payload.aud !== firebaseProjectId) return null;
-    if (payload.iss !== `https://securetoken.google.com/${firebaseProjectId}`) return null;
-    if (typeof payload.sub !== 'string' || !payload.sub) return null;
-    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
-    if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) return null;
-    if (typeof payload.email !== 'string' || payload.email_verified !== true) return null;
-
-    return {
-      uid: payload.sub,
-      email: payload.email.toLowerCase(),
-      emailVerified: true,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function loadAuthCredentialFromDisk(): Promise<void> {
-  try {
-    const content = await fs.readFile(AUTH_CREDENTIAL_FILE, 'utf8');
-    const parsed = JSON.parse(content) as Partial<StoredCredential>;
-    if (
-      typeof parsed.username === 'string' &&
-      /^[a-zA-Z0-9_.\-]{3,64}$/.test(parsed.username) &&
-      typeof parsed.salt === 'string' &&
-      /^[a-fA-F0-9]{16,128}$/.test(parsed.salt) &&
-      typeof parsed.hashHex === 'string' &&
-      /^[a-fA-F0-9]{32,256}$/.test(parsed.hashHex) &&
-      parsed.algorithm === 'pbkdf2_sha256'
-    ) {
-      claimedCredential = {
-        username: parsed.username,
-        salt: parsed.salt.toLowerCase(),
-        hashHex: parsed.hashHex.toLowerCase(),
-        algorithm: 'pbkdf2_sha256',
-        iterations:
-          typeof parsed.iterations === 'number' &&
-          parsed.iterations >= 100_000 &&
-          parsed.iterations <= 600_000
-            ? Math.round(parsed.iterations)
-            : 100_000,
-        source: parsed.source === 'cloud_firestore' ? 'cloud_firestore' : 'claimed',
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
-      };
-    }
-  } catch {
-    // No persisted hashed credential on disk yet
-  }
-}
-
-async function persistAuthCredentialToDisk(cred: StoredCredential): Promise<void> {
-  try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    const tempFile = path.resolve(DATA_DIR, `mpp-auth-credential.${process.pid}.tmp`);
-    await fs.writeFile(tempFile, JSON.stringify(cred), 'utf8');
-    await fs.rename(tempFile, AUTH_CREDENTIAL_FILE);
-  } catch (err) {
-    console.warn('Gagal menyimpan hash kredensial:', err instanceof Error ? err.message : err);
-  }
-}
 
 let savedSnapshot: ServerSpreadsheetSnapshot | null = null;
 let liveFetchCache: {
@@ -922,9 +581,74 @@ async function fetchLiveSpreadsheet(spreadsheetId: string): Promise<ServerSpread
   return await fetchLivePublicSpreadsheet(spreadsheetId);
 }
 
+function sanitizeSingleManualEntry(raw: unknown, existingId?: string): ServerManualEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Record<string, unknown>;
+  const wilayahKerja =
+    typeof item.wilayahKerja === 'string' ? item.wilayahKerja.trim().slice(0, 160) : '';
+  const namaMpp = typeof item.namaMpp === 'string' ? item.namaMpp.trim().slice(0, 200) : '';
+  if (!wilayahKerja || !namaMpp) return null;
+
+  const rawId =
+    existingId ||
+    (typeof item.entryId === 'string' && item.entryId.trim()
+      ? item.entryId.trim().slice(0, 128)
+      : `entry_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const entryId = rawId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  if (!entryId) return null;
+
+  const jumlahNum =
+    typeof item.jumlahTransaksi === 'number' && Number.isFinite(item.jumlahTransaksi)
+      ? Math.max(0, Math.min(10_000_000, Math.round(item.jumlahTransaksi)))
+      : 0;
+
+  return {
+    entryId,
+    sheetTitle:
+      typeof item.sheetTitle === 'string' && item.sheetTitle.trim()
+        ? item.sheetTitle.trim().slice(0, 150)
+        : 'Rekapitulasi',
+    wilayahKerja,
+    namaMpp,
+    statusPetugas: item.statusPetugas === 'Tidak Ada' ? 'Tidak Ada' : 'Onsite',
+    statusPks:
+      item.statusPks === 'Tidak Ada PKS' || item.statusPks === 'Progress PKS'
+        ? item.statusPks
+        : 'Ada PKS',
+    jumlahTransaksi: jumlahNum,
+    jenisPeserta:
+      typeof item.jenisPeserta === 'string' && item.jenisPeserta.trim()
+        ? item.jenisPeserta.trim().slice(0, 100)
+        : 'PBPU',
+    jenisLayanan:
+      typeof item.jenisLayanan === 'string' && item.jenisLayanan.trim()
+        ? item.jenisLayanan.trim().slice(0, 120)
+        : 'Permintaan Informasi',
+    catatan: typeof item.catatan === 'string' ? item.catatan.trim().slice(0, 500) : '',
+  };
+}
+
+const DEFAULT_MPP_SPREADSHEET_ID = '1QMr6nKzyMDZAVLUbCXctArwNt0JOz8WHvpedV9rEWSU';
+
+function ensureSnapshotContainer(): ServerSpreadsheetSnapshot {
+  if (savedSnapshot) return savedSnapshot;
+  const envSpreadsheetId = extractValidSpreadsheetId(process.env.MPP_SPREADSHEET_ID);
+  const spreadsheetId = envSpreadsheetId || DEFAULT_MPP_SPREADSHEET_ID;
+  savedSnapshot = {
+    spreadsheetId,
+    title: 'MPP Semesta',
+    webViewLink: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+    sheets: [{ sheetId: 0, title: 'Rekapitulasi s.d Des', index: 0, kind: 'rekapitulasi' }],
+    valuesByTitle: {},
+    manualEntries: [],
+    syncedAt: new Date().toISOString(),
+    syncedBy: 'KOMPAS MPP',
+    isPublicSource: true,
+  };
+  return savedSnapshot;
+}
+
 async function startServer() {
-  await loadFirebaseProjectId();
-  await loadAuthCredentialFromDisk();
   await loadSnapshotFromDisk();
 
   const app = express();
@@ -944,267 +668,24 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
-    const mode = getAuthMode();
-    res.json({
-      configured: mode !== 'unconfigured',
-      mode,
-      usernameHint: getUsernameHint(),
-      cloudSynced: claimedCredential?.source === 'cloud_firestore',
-    });
-  });
-
-  app.post('/api/auth/setup', async (req: Request, res: Response) => {
-    const clientKey = req.ip || 'unknown';
-    if (!checkRateLimit(`setup:${clientKey}`)) {
-      res.status(429).json({
-        error: 'Terlalu banyak percobaan. Silakan tunggu beberapa menit.',
-      });
-      return;
-    }
-
-    if (getAuthMode() !== 'unconfigured') {
-      res.status(409).json({
-        error: 'Akun akses sudah terkonfigurasi. Silakan masuk dengan username dan password.',
-      });
-      return;
-    }
-
-    const rawUsername = req.body?.username;
-    const rawPassword = req.body?.password;
-
-    if (typeof rawUsername !== 'string' || typeof rawPassword !== 'string') {
-      res.status(400).json({ error: 'Username dan password harus diisi.' });
-      return;
-    }
-
-    const username = rawUsername.trim();
-    if (!/^[a-zA-Z0-9_.\-]{3,64}$/.test(username)) {
-      res.status(400).json({
-        error:
-          'Username harus 3–64 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).',
-      });
-      return;
-    }
-    if (rawPassword.length < 8 || rawPassword.length > 128) {
-      res.status(400).json({ error: 'Password harus terdiri dari 8–128 karakter.' });
-      return;
-    }
-
-    const saltHex = crypto.randomBytes(16).toString('hex');
-    const iterations = 100_000;
-    const hashHex = hashPasswordPbkdf2Hex(rawPassword, saltHex, iterations);
-    claimedCredential = {
-      username,
-      salt: saltHex,
-      hashHex,
-      algorithm: 'pbkdf2_sha256',
-      iterations,
-      source: 'claimed',
-      updatedAt: new Date().toISOString(),
-    };
-    await persistAuthCredentialToDisk(claimedCredential);
-
-    clearRateLimit(`setup:${clientKey}`);
-    const token = createSignedToken(username);
-    res.status(201).json({
-      token,
-      username,
-      mode: 'claimed',
-    });
-  });
-
-  app.post('/api/auth/login', (req: Request, res: Response) => {
-    const clientKey = req.ip || 'unknown';
-    if (!checkRateLimit(`login:${clientKey}`)) {
-      res.status(429).json({
-        error: 'Terlalu banyak percobaan login gagal. Coba lagi dalam 5 menit.',
-      });
-      return;
-    }
-
-    const mode = getAuthMode();
-    if (mode === 'unconfigured') {
-      res.status(409).json({
-        error: 'Password akses belum dikonfigurasi. Lakukan aktivasi akses terlebih dahulu.',
-        mode,
-      });
-      return;
-    }
-
-    const rawUsername = req.body?.username;
-    const rawPassword = req.body?.password;
-
-    if (typeof rawUsername !== 'string' || typeof rawPassword !== 'string') {
-      res.status(400).json({ error: 'Username dan password wajib diisi.' });
-      return;
-    }
-
-    const username = rawUsername.trim();
-    if (!username || !rawPassword || rawPassword.length > 128) {
-      res.status(400).json({ error: 'Username dan password tidak valid.' });
-      return;
-    }
-
-    const envCred = getEnvCredential();
-    if (envCred) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const expectedHash = hashPasswordScrypt(envCred.password, salt);
-      const actualHash = hashPasswordScrypt(rawPassword, salt);
-      const userOk = safeStringEqual(username, envCred.username);
-      const passOk = crypto.timingSafeEqual(actualHash, expectedHash);
-      if (!userOk || !passOk) {
-        res.status(401).json({ error: 'Username atau password salah.' });
-        return;
-      }
-      clearRateLimit(`login:${clientKey}`);
-      const token = createSignedToken(envCred.username);
-      res.json({ token, username: envCred.username, mode: 'env' });
-      return;
-    }
-
-    if (claimedCredential) {
-      const userOk = safeStringEqual(username, claimedCredential.username);
-      const passOk = verifyStoredCredential(rawPassword, claimedCredential);
-      if (!userOk || !passOk) {
-        res.status(401).json({ error: 'Username atau password salah.' });
-        return;
-      }
-      clearRateLimit(`login:${clientKey}`);
-      const token = createSignedToken(claimedCredential.username);
-      res.json({
-        token,
-        username: claimedCredential.username,
-        mode: 'claimed',
-        cloudSynced: claimedCredential.source === 'cloud_firestore',
-      });
-      return;
-    }
-
-    res.status(401).json({ error: 'Autentikasi tidak tersedia.' });
-  });
-
-  app.get('/api/auth/pending-cloud-sync', (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir.' });
-      return;
-    }
-    if (!claimedCredential || claimedCredential.algorithm !== 'pbkdf2_sha256') {
-      res.json({ hasCredential: false });
-      return;
-    }
-    res.json({
-      hasCredential: true,
-      username: claimedCredential.username,
-      passwordSalt: claimedCredential.salt,
-      passwordHash: claimedCredential.hashHex,
-      hashAlgorithm: claimedCredential.algorithm,
-      iterations: claimedCredential.iterations ?? 100_000,
-      source: claimedCredential.source,
-    });
-  });
-
-  app.post('/api/auth/sync-cloud-credential', async (req: Request, res: Response) => {
-    const bearerSession = verifyBearerToken(req.headers.authorization);
-    const rawFirebaseIdToken =
-      typeof req.body?.firebaseIdToken === 'string' ? req.body.firebaseIdToken : '';
-    const verifiedFb = rawFirebaseIdToken
-      ? await verifyFirebaseIdToken(rawFirebaseIdToken)
-      : null;
-
-    const isAdminFb = Boolean(verifiedFb && verifiedFb.email === ADMIN_EMAIL);
-    const isAllowedInitialBootstrap = Boolean(verifiedFb && !claimedCredential);
-    if (!bearerSession && !isAdminFb && !isAllowedInitialBootstrap) {
-      res.status(401).json({
-        error: 'Diperlukan sesi login aktif atau akun Google Admin terverifikasi untuk sinkronisasi kredensial.',
-      });
-      return;
-    }
-
-    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-    const passwordSalt =
-      typeof req.body?.passwordSalt === 'string' ? req.body.passwordSalt.trim().toLowerCase() : '';
-    const passwordHash =
-      typeof req.body?.passwordHash === 'string' ? req.body.passwordHash.trim().toLowerCase() : '';
-    const hashAlgorithm = req.body?.hashAlgorithm;
-    const iterations =
-      typeof req.body?.iterations === 'number' && Number.isFinite(req.body.iterations)
-        ? Math.round(req.body.iterations)
-        : 100_000;
-
-    if (
-      !/^[a-zA-Z0-9_.\-]{3,64}$/.test(username) ||
-      !/^[a-f0-9]{16,128}$/.test(passwordSalt) ||
-      passwordSalt.length % 2 !== 0 ||
-      !/^[a-f0-9]{32,256}$/.test(passwordHash) ||
-      passwordHash.length % 2 !== 0 ||
-      hashAlgorithm !== 'pbkdf2_sha256' ||
-      iterations < 100_000 ||
-      iterations > 600_000
-    ) {
-      res.status(400).json({ error: 'Payload kredensial hash tidak valid.' });
-      return;
-    }
-
-    claimedCredential = {
-      username,
-      salt: passwordSalt,
-      hashHex: passwordHash,
-      algorithm: 'pbkdf2_sha256',
-      iterations,
-      source: 'cloud_firestore',
-      updatedAt: new Date().toISOString(),
-    };
-    await persistAuthCredentialToDisk(claimedCredential);
-
-    res.json({
-      ok: true,
-      username,
-      mode: getAuthMode(),
-      cloudSynced: true,
-    });
-  });
-
-  app.get('/api/auth/me', (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir.' });
-      return;
-    }
-    res.json({
-      authenticated: true,
-      username: verified.username,
-    });
-  });
-
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (verified) {
-      activeSessions.delete(verified.jti);
-    }
-    res.json({ ok: true });
-  });
-
   // --------------------------------------------------------------------------
-  // Cross-User Synchronized Spreadsheet Endpoints (Requires Single Login Bearer)
+  // Open Dashboard Synchronization Endpoints (No Login Required)
   // --------------------------------------------------------------------------
 
-  app.get('/api/sheets/data', async (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Sesi tidak valid. Silakan login kembali.' });
-      return;
-    }
-
+  app.get('/api/sheets/data', async (_req: Request, res: Response) => {
     const envSpreadsheetId = extractValidSpreadsheetId(process.env.MPP_SPREADSHEET_ID);
-    const targetSpreadsheetId = envSpreadsheetId || savedSnapshot?.spreadsheetId || null;
+    const targetSpreadsheetId =
+      envSpreadsheetId ||
+      (savedSnapshot && savedSnapshot.spreadsheetId !== 'kompas_mpp_semesta_default'
+        ? savedSnapshot.spreadsheetId
+        : DEFAULT_MPP_SPREADSHEET_ID);
 
     if (targetSpreadsheetId) {
       const shouldTryLive =
         Boolean(envSpreadsheetId) ||
         Boolean(process.env.GOOGLE_SHEETS_API_KEY?.trim()) ||
-        Boolean(savedSnapshot?.isPublicSource);
+        Boolean(savedSnapshot?.isPublicSource) ||
+        targetSpreadsheetId === DEFAULT_MPP_SPREADSHEET_ID;
 
       if (shouldTryLive) {
         if (
@@ -1263,12 +744,6 @@ async function startServer() {
   });
 
   app.post('/api/sheets/snapshot', async (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Sesi tidak valid. Silakan login kembali.' });
-      return;
-    }
-
     const spreadsheetId = extractValidSpreadsheetId(req.body?.spreadsheetId);
     if (!spreadsheetId) {
       res.status(400).json({ error: 'ID Google Spreadsheet tidak valid.' });
@@ -1317,7 +792,7 @@ async function startServer() {
     const syncedBy =
       typeof req.body?.syncedBy === 'string' && req.body.syncedBy.trim()
         ? req.body.syncedBy.trim().slice(0, 120)
-        : verified.username;
+        : 'KOMPAS MPP';
 
     const manualEntries =
       req.body?.manualEntries !== undefined
@@ -1346,12 +821,6 @@ async function startServer() {
   });
 
   app.post('/api/sheets/public-source', async (req: Request, res: Response) => {
-    const verified = verifyBearerToken(req.headers.authorization);
-    if (!verified) {
-      res.status(401).json({ error: 'Sesi tidak valid. Silakan login kembali.' });
-      return;
-    }
-
     const spreadsheetId = extractValidSpreadsheetId(req.body?.spreadsheetInput);
     if (!spreadsheetId) {
       res.status(400).json({ error: 'Format link atau ID Google Spreadsheet tidak valid.' });
@@ -1360,7 +829,8 @@ async function startServer() {
 
     try {
       const liveData = await fetchLiveSpreadsheet(spreadsheetId);
-      liveData.syncedBy = `${verified.username} (Link Publik)`;
+      liveData.syncedBy = 'Google Sheets Publik (Server)';
+      liveData.manualEntries = savedSnapshot?.manualEntries ?? [];
       liveFetchCache = {
         spreadsheetId,
         fetchedAt: Date.now(),
@@ -1382,6 +852,81 @@ async function startServer() {
           : 'Gagal mengambil data langsung dari Google Spreadsheet. Pastikan link valid dan dapat diakses.',
       });
     }
+  });
+
+  app.post('/api/sheets/manual-entries', async (req: Request, res: Response) => {
+    const cleanEntry = sanitizeSingleManualEntry(req.body);
+    if (!cleanEntry) {
+      res.status(400).json({ error: 'Wilayah Kerja dan Nama MPP wajib diisi.' });
+      return;
+    }
+
+    const snapshot = ensureSnapshotContainer();
+    const existing = snapshot.manualEntries ?? [];
+    if (existing.length >= 500) {
+      res.status(400).json({ error: 'Kapasitas entri manual server telah mencapai batas maksimum (500).' });
+      return;
+    }
+
+    snapshot.manualEntries = [...existing, cleanEntry];
+    snapshot.syncedAt = new Date().toISOString();
+    await persistSnapshotToDisk(snapshot);
+
+    res.status(201).json({
+      ok: true,
+      entry: cleanEntry,
+      manualEntries: snapshot.manualEntries,
+    });
+  });
+
+  app.put('/api/sheets/manual-entries/:entryId', async (req: Request, res: Response) => {
+    const entryId = req.params.entryId?.trim().slice(0, 128);
+    if (!entryId || !/^[a-zA-Z0-9_\-]+$/.test(entryId)) {
+      res.status(400).json({ error: 'ID entri tidak valid.' });
+      return;
+    }
+
+    const cleanEntry = sanitizeSingleManualEntry(req.body, entryId);
+    if (!cleanEntry) {
+      res.status(400).json({ error: 'Wilayah Kerja dan Nama MPP wajib diisi.' });
+      return;
+    }
+
+    const snapshot = ensureSnapshotContainer();
+    const existing = snapshot.manualEntries ?? [];
+    const idx = existing.findIndex((item) => item.entryId === entryId);
+    if (idx === -1) {
+      snapshot.manualEntries = [...existing, cleanEntry];
+    } else {
+      snapshot.manualEntries = existing.map((item) => (item.entryId === entryId ? cleanEntry : item));
+    }
+    snapshot.syncedAt = new Date().toISOString();
+    await persistSnapshotToDisk(snapshot);
+
+    res.json({
+      ok: true,
+      entry: cleanEntry,
+      manualEntries: snapshot.manualEntries,
+    });
+  });
+
+  app.delete('/api/sheets/manual-entries/:entryId', async (req: Request, res: Response) => {
+    const entryId = req.params.entryId?.trim().slice(0, 128);
+    if (!entryId || !/^[a-zA-Z0-9_\-]+$/.test(entryId)) {
+      res.status(400).json({ error: 'ID entri tidak valid.' });
+      return;
+    }
+
+    const snapshot = ensureSnapshotContainer();
+    const existing = snapshot.manualEntries ?? [];
+    snapshot.manualEntries = existing.filter((item) => item.entryId !== entryId);
+    snapshot.syncedAt = new Date().toISOString();
+    await persistSnapshotToDisk(snapshot);
+
+    res.json({
+      ok: true,
+      manualEntries: snapshot.manualEntries,
+    });
   });
 
   // Never let unknown /api/* requests fall through to SPA HTML

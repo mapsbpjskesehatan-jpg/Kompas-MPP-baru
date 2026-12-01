@@ -17,6 +17,7 @@ interface DataTableViewProps {
 }
 
 type SortField =
+  | 'bulan'
   | 'wilayahKerja'
   | 'jumlahMppWilayah'
   | 'namaMpp'
@@ -45,6 +46,11 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
 }) => {
   const [sortField, setSortField] = useState<SortField>('jumlahTransaksi');
   const [sortAsc, setSortAsc] = useState(false);
+
+  const showMonthColumn = useMemo(() => {
+    const distinctMonths = new Set(records.map((r) => r.bulan).filter(Boolean));
+    return distinctMonths.size > 1;
+  }, [records]);
 
   const wilayahLookup = useMemo(() => {
     const map = new Map<string, WilayahAggregation>();
@@ -157,6 +163,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
 
     const headers = isMonthlyMode
       ? [
+          ...(showMonthColumn ? ['Bulan'] : []),
           'Nama KC',
           ...CANONICAL_PESERTA_LABELS,
           ...CANONICAL_LAYANAN_LABELS,
@@ -179,6 +186,7 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
       ...sortedRows.map(({ rec, jumlahMppWilayah, onsiteVal, tidakAdaVal, statusDisplay }) =>
         (isMonthlyMode
           ? [
+              ...(showMonthColumn ? [rec.bulan ?? ''] : []),
               rec.wilayahKerja,
               ...CANONICAL_PESERTA_LABELS.map((lbl) => rec.pesertaBreakdown[lbl] ?? 0),
               ...CANONICAL_LAYANAN_LABELS.map((lbl) => rec.layananBreakdown[lbl] ?? 0),
@@ -264,6 +272,17 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
             <thead>
               <tr className="bg-gradient-to-r from-[#0B1F3A] via-[#102E54] to-[#0F2744] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] text-slate-100 text-xs font-medium">
                 <th className="py-3 px-3.5 w-11 text-right font-mono text-slate-300">#</th>
+                {isMonthlyMode && showMonthColumn && (
+                  <th className="py-3 px-3.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSort('bulan')}
+                      className="hover:text-teal-200 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      Bulan {renderSortIcon('bulan')}
+                    </button>
+                  </th>
+                )}
                 <th className="py-3 px-3.5">
                   <button
                     type="button"
@@ -399,6 +418,11 @@ export const DataTableView: React.FC<DataTableViewProps> = ({
                       <td className="py-2.5 px-3.5 text-right font-mono text-xs text-slate-400 tabular-nums">
                         {index + 1}
                       </td>
+                      {isMonthlyMode && showMonthColumn && (
+                        <td className="py-2.5 px-3.5 font-medium text-sky-800 whitespace-nowrap">
+                          {rec.bulan ?? '—'}
+                        </td>
+                      )}
                       <td className="py-2.5 px-3.5 font-semibold text-slate-900 whitespace-nowrap">
                         {rec.wilayahKerja}
                       </td>

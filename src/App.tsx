@@ -4,11 +4,11 @@ import {
   Activity,
   Building2,
   Calendar,
+  Check,
+  ChevronDown,
   ExternalLink,
-  KeyRound,
   Layers,
   LayoutDashboard,
-  LogOut,
   MapPin,
   Menu,
   PlusCircle,
@@ -24,7 +24,6 @@ import {
   getAccessToken,
   googleSignIn,
   initAuth,
-  logout,
 } from './lib/firebaseAuth';
 import {
   extractSpreadsheetIdFromInput,
@@ -60,13 +59,9 @@ import {
   deleteColumnMappingFromFirestore,
   deleteManualEntry,
   loadWorkspaceFromFirestore,
-  MppAuthCredentialDoc,
   MppManualEntryDoc,
   MppManualEntryInput,
-  saveAuthCredentialToFirestore,
   saveColumnMappingToFirestore,
-  savePrehashedAuthCredentialToFirestore,
-  subscribeAuthCredential,
   subscribeColumnMappings,
   subscribeManualEntries,
   syncSpreadsheetToFirestore,
@@ -74,7 +69,6 @@ import {
   upsertUserProfile,
 } from './lib/firestoreSyncService';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
-import { SingleLoginScreen } from './components/SingleLoginScreen';
 import {
   ActiveFilterStrip,
   CategoryBreakdownPanel,
@@ -85,7 +79,6 @@ import {
 import { DataTableView } from './components/DataTableView';
 import { ColumnMappingModal } from './components/ColumnMappingModal';
 import { ManualEntryModal } from './components/ManualEntryModal';
-import { AuthCredentialModal } from './components/AuthCredentialModal';
 
 type ViewTab = 'overview' | 'wilayah' | 'table';
 
@@ -100,6 +93,8 @@ const INITIAL_FILTERS: FilterState = {
 
 const AUTO_SYNC_INTERVAL_MS = 30_000;
 const KOMPAS_MPP_LOGO = '/assets/aistudio/Logo_KOMPAS_MPP_BPJS_Kesehatan_1534f40d.png';
+const DEFAULT_MPP_SPREADSHEET_ID = '1QMr6nKzyMDZAVLUbCXctArwNt0JOz8WHvpedV9rEWSU';
+const DEFAULT_MPP_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_MPP_SPREADSHEET_ID}/edit`;
 
 function formatTimeId(date: Date | null): string {
   if (!date) return '—';
@@ -115,9 +110,6 @@ function getMappingStorageKey(spreadsheetId: string, sheetTitle: string): string
 }
 
 export default function App() {
-  const [singleAuth, setSingleAuth] = useState<{ token: string; username: string } | null>(
-    null
-  );
   const [user, setUser] = useState<User | null>(null);
   const [needsAuth, setNeedsAuth] = useState<boolean>(true);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
@@ -133,6 +125,9 @@ export default function App() {
   const [spreadsheetUrl, setSpreadsheetUrl] = useState<string>('');
   const [sheetTabs, setSheetTabs] = useState<SheetTabInfo[]>([]);
   const [selectedSheetTitle, setSelectedSheetTitle] = useState<string>('');
+  const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
+  const [sidebarMonthMenuOpen, setSidebarMonthMenuOpen] = useState<boolean>(false);
+  const [toolbarPeriodMenuOpen, setToolbarPeriodMenuOpen] = useState<boolean>(false);
 
   // Raw values & parsed data
   const [rawValues, setRawValues] = useState<string[][]>([]);
@@ -150,7 +145,7 @@ export default function App() {
     'none' | 'api_disabled' | 'insufficient_scope' | 'not_found' | 'xlsx_only' | 'other'
   >('none');
   const [quickLinkInput, setQuickLinkInput] = useState<string>('');
-  const [publicSourceInput, setPublicSourceInput] = useState<string>('');
+  const [publicSourceInput, setPublicSourceInput] = useState<string>(DEFAULT_MPP_SPREADSHEET_URL);
   const [isConnectingPublic, setIsConnectingPublic] = useState<boolean>(false);
   const [isMappingModalOpen, setIsMappingModalOpen] = useState<boolean>(false);
   const [syncSourceMode, setSyncSourceMode] = useState<'oauth' | 'server_live' | 'snapshot' | null>(
@@ -160,16 +155,13 @@ export default function App() {
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isManualEntryModalOpen, setIsManualEntryModalOpen] = useState<boolean>(false);
-  const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
   const [firestoreManualEntries, setFirestoreManualEntries] = useState<MppManualEntryDoc[]>([]);
   const [serverManualEntries, setServerManualEntries] = useState<MppManualEntryDoc[]>([]);
-  const [cloudCredential, setCloudCredential] = useState<MppAuthCredentialDoc | null>(null);
   const [firestoreMappingsByKey, setFirestoreMappingsByKey] = useState<
     Record<string, Partial<ColumnMapping>>
   >({});
 
   const hasFirestoreEntriesSnapshotRef = useRef<boolean>(false);
-  const didBootstrapCloudCredRef = useRef<boolean>(false);
 
   const manualEntries = useMemo<MppManualEntryDoc[]>(() => {
     const map = new Map<string, MppManualEntryDoc>();
@@ -194,14 +186,12 @@ export default function App() {
   const activeFileIdRef = useRef<string>('');
   const oauthDirectReadableRef = useRef<boolean>(false);
   const hasServerDataRef = useRef<boolean>(false);
-  const singleAuthTokenRef = useRef<string | null>(null);
   const userEmailRef = useRef<string | null>(null);
   const firebaseUserRef = useRef<User | null>(null);
   const manualEntriesRef = useRef<MppManualEntryDoc[]>([]);
-
-  useEffect(() => {
-    singleAuthTokenRef.current = singleAuth?.token ?? null;
-  }, [singleAuth?.token]);
+  const selectedSheetTitleRef = useRef<string>('');
+  const selectedMonthsRef = useRef<string[]>([]);
+  const toolbarPeriodMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     userEmailRef.current = user?.email ?? firebaseUser?.email ?? null;
@@ -214,6 +204,37 @@ export default function App() {
   useEffect(() => {
     manualEntriesRef.current = manualEntries;
   }, [manualEntries]);
+
+  useEffect(() => {
+    selectedSheetTitleRef.current = selectedSheetTitle;
+  }, [selectedSheetTitle]);
+
+  useEffect(() => {
+    selectedMonthsRef.current = selectedMonths;
+  }, [selectedMonths]);
+
+  useEffect(() => {
+    if (!toolbarPeriodMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        toolbarPeriodMenuRef.current &&
+        !toolbarPeriodMenuRef.current.contains(e.target as Node)
+      ) {
+        setToolbarPeriodMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setToolbarPeriodMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [toolbarPeriodMenuOpen]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -239,7 +260,6 @@ export default function App() {
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) {
       hasFirestoreEntriesSnapshotRef.current = false;
-      didBootstrapCloudCredRef.current = false;
       return;
     }
 
@@ -251,73 +271,10 @@ export default function App() {
     const unsubMappings = subscribeColumnMappings(firebaseUser, (maps) => {
       setFirestoreMappingsByKey(maps);
     });
-    const unsubAuthCred = subscribeAuthCredential(firebaseUser, (cred) => {
-      setCloudCredential(cred);
-      if (cred) {
-        didBootstrapCloudCredRef.current = true;
-        void (async () => {
-          try {
-            const idToken = await firebaseUser.getIdToken();
-            const authToken = singleAuthTokenRef.current;
-            await fetch('/api/auth/sync-cloud-credential', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-              },
-              body: JSON.stringify({
-                firebaseIdToken: idToken,
-                username: cred.username,
-                passwordSalt: cred.passwordSalt,
-                passwordHash: cred.passwordHash,
-                hashAlgorithm: cred.hashAlgorithm,
-                iterations: cred.iterations,
-              }),
-            });
-          } catch {
-            // Non-blocking credential sync
-          }
-        })();
-      } else if (!didBootstrapCloudCredRef.current && singleAuthTokenRef.current) {
-        didBootstrapCloudCredRef.current = true;
-        void (async () => {
-          try {
-            const res = await fetch('/api/auth/pending-cloud-sync', {
-              headers: { Authorization: `Bearer ${singleAuthTokenRef.current}` },
-              cache: 'no-store',
-            });
-            if (!res.ok) return;
-            const pending = (await res.json()) as {
-              hasCredential?: boolean;
-              username?: string;
-              passwordSalt?: string;
-              passwordHash?: string;
-              iterations?: number;
-            };
-            if (
-              pending.hasCredential &&
-              pending.username &&
-              pending.passwordSalt &&
-              pending.passwordHash
-            ) {
-              await savePrehashedAuthCredentialToFirestore(firebaseUser, {
-                username: pending.username,
-                passwordSalt: pending.passwordSalt,
-                passwordHash: pending.passwordHash,
-                iterations: pending.iterations,
-              });
-            }
-          } catch {
-            // Non-blocking initial credential bootstrap to Firestore
-          }
-        })();
-      }
-    });
 
     return () => {
       unsubEntries();
       unsubMappings();
-      unsubAuthCred();
     };
   }, [firebaseUser]);
 
@@ -401,11 +358,7 @@ export default function App() {
       valuesByTitle: Record<string, string[][]>;
       manualEntries?: MppManualEntryDoc[];
     }) => {
-      const authToken = singleAuthTokenRef.current;
-      if (
-        !authToken ||
-        (Object.keys(payload.valuesByTitle).length === 0 && !payload.manualEntries)
-      ) {
+      if (Object.keys(payload.valuesByTitle).length === 0 && !payload.manualEntries) {
         return;
       }
       try {
@@ -413,12 +366,11 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
           },
           body: JSON.stringify({
             ...payload,
             manualEntries: payload.manualEntries ?? manualEntriesRef.current,
-            syncedBy: userEmailRef.current || 'KompasMPP',
+            syncedBy: userEmailRef.current || 'KOMPAS MPP',
           }),
         });
         hasServerDataRef.current = true;
@@ -486,17 +438,11 @@ export default function App() {
 
   const loadFromServerSync = useCallback(
     async (silent = false, preserveSelectedTab = true): Promise<boolean> => {
-      const authToken = singleAuthTokenRef.current;
-      if (!authToken) return false;
-
       if (!silent) {
         setIsSyncing(true);
       }
       try {
         const res = await fetch('/api/sheets/data', {
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-          },
           cache: 'no-store',
         });
 
@@ -559,14 +505,37 @@ export default function App() {
             return (lower.includes('rekap') && lower.includes('petugas')) || lower === 'petugas';
           }) ?? rekapTabMatch;
 
+        const loadedSheets = data.sheets;
+        const currentSelectedMonths = selectedMonthsRef.current;
+        const validSelectedMonths = preserveSelectedTab
+          ? currentSelectedMonths.filter((m) => loadedSheets.some((t) => t.title === m))
+          : [];
+
+        const currentSelectedTitle = selectedSheetTitleRef.current;
         const targetTab =
+          (validSelectedMonths.length > 0 &&
+            data.sheets.find((t) => t.title === validSelectedMonths[0])) ||
           (preserveSelectedTab &&
-            selectedSheetTitle &&
-            data.sheets.find((t) => t.title === selectedSheetTitle)) ||
+            currentSelectedTitle &&
+            data.sheets.find((t) => t.title === currentSelectedTitle)) ||
           rekapTabMatch ||
           data.sheets[0];
 
+        if (validSelectedMonths.length > 0) {
+          if (
+            validSelectedMonths.length !== currentSelectedMonths.length ||
+            validSelectedMonths.some((m, i) => m !== currentSelectedMonths[i])
+          ) {
+            selectedMonthsRef.current = validSelectedMonths;
+            setSelectedMonths(validSelectedMonths);
+          }
+        } else if (currentSelectedMonths.length > 0) {
+          selectedMonthsRef.current = [];
+          setSelectedMonths([]);
+        }
+
         if (targetTab) {
+          selectedSheetTitleRef.current = targetTab.title;
           setSelectedSheetTitle(targetTab.title);
           const nextValues = valuesMap[targetTab.title] ?? [];
           const hash = JSON.stringify(nextValues);
@@ -594,13 +563,11 @@ export default function App() {
         }
       }
     },
-    [selectedSheetTitle]
+    []
   );
 
   const connectPublicSpreadsheetLink = useCallback(
     async (linkOrId: string): Promise<boolean> => {
-      const authToken = singleAuthTokenRef.current;
-      if (!authToken) return false;
       setIsConnectingPublic(true);
       setDataError(null);
       setErrorCategory('none');
@@ -609,7 +576,6 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
           },
           body: JSON.stringify({ spreadsheetInput: linkOrId }),
         });
@@ -777,6 +743,7 @@ export default function App() {
           structure.sheets[0];
 
         if (!targetTab) {
+          selectedSheetTitleRef.current = '';
           setSelectedSheetTitle('');
           setRawValues([]);
           setErrorCategory('other');
@@ -784,6 +751,7 @@ export default function App() {
           return;
         }
 
+        selectedSheetTitleRef.current = targetTab.title;
         setSelectedSheetTitle(targetTab.title);
         lastValuesHashRef.current = '';
         const collected = await fetchSheetContent(
@@ -850,13 +818,13 @@ export default function App() {
           const preferred =
             (savedId && discovery.googleSheets.find((f) => f.id === savedId)) ||
             discovery.googleSheets[0];
-          await loadSpreadsheetById(token, preferred.id);
+          await loadSpreadsheetById(token, preferred.id, selectedSheetTitleRef.current || undefined);
           return;
         }
 
         if (savedId) {
           try {
-            await loadSpreadsheetById(token, savedId);
+            await loadSpreadsheetById(token, savedId, selectedSheetTitleRef.current || undefined);
             return;
           } catch {
             localStorage.removeItem('mpp_preferred_spreadsheet_id');
@@ -891,7 +859,7 @@ export default function App() {
         const savedId = localStorage.getItem('mpp_preferred_spreadsheet_id');
         if (savedId) {
           try {
-            await loadSpreadsheetById(token, savedId);
+            await loadSpreadsheetById(token, savedId, selectedSheetTitleRef.current || undefined);
             return;
           } catch {
             // fall through
@@ -910,58 +878,85 @@ export default function App() {
     [handleApiError, loadFromServerSync, loadSpreadsheetById]
   );
 
-  // Trigger initial server sync + Firestore recovery + optional Google OAuth sync once Single Login succeeds
+  // Trigger initial server sync + Firestore recovery + optional Google OAuth sync on mount
   useEffect(() => {
-    if (!singleAuth) return;
     let cancelled = false;
 
     (async () => {
       if (!activeFileIdRef.current) {
         setIsInitialLoading(true);
       }
-      const loadedFromServer = await loadFromServerSync(true, false);
+      const loadedFromServer = await loadFromServerSync(
+        true,
+        Boolean(selectedSheetTitleRef.current)
+      );
       if (cancelled) return;
 
-      // If server snapshot is empty (e.g., cold start), restore workspace directly from Cloud Firestore
-      if (!loadedFromServer && firebaseUser?.emailVerified) {
-        try {
-          const fbWorkspace = await loadWorkspaceFromFirestore(firebaseUser);
-          if (fbWorkspace && !cancelled) {
-            setServerValuesByTitle(fbWorkspace.valuesByTitle);
-            setSyncSourceMode('snapshot');
-            activeFileIdRef.current = fbWorkspace.spreadsheetId;
-            lastModifiedRef.current = fbWorkspace.modifiedTime;
-            setActiveFile({
-              id: fbWorkspace.spreadsheetId,
-              name: fbWorkspace.title,
-              webViewLink: fbWorkspace.webViewLink,
-              modifiedTime: fbWorkspace.modifiedTime,
-            });
-            setSpreadsheetUrl(fbWorkspace.webViewLink);
-            setSheetTabs(fbWorkspace.sheets);
+      // If server snapshot is empty (e.g., cold start), try built-in spreadsheet link or Firestore recovery
+      if (!loadedFromServer && !cancelled) {
+        let recovered = false;
+        if (firebaseUser?.emailVerified) {
+          try {
+            const fbWorkspace = await loadWorkspaceFromFirestore(firebaseUser);
+            if (fbWorkspace && !cancelled) {
+              recovered = true;
+              setServerValuesByTitle(fbWorkspace.valuesByTitle);
+              setSyncSourceMode('snapshot');
+              activeFileIdRef.current = fbWorkspace.spreadsheetId;
+              lastModifiedRef.current = fbWorkspace.modifiedTime;
+              setActiveFile({
+                id: fbWorkspace.spreadsheetId,
+                name: fbWorkspace.title,
+                webViewLink: fbWorkspace.webViewLink,
+                modifiedTime: fbWorkspace.modifiedTime,
+              });
+              setSpreadsheetUrl(fbWorkspace.webViewLink);
+              setSheetTabs(fbWorkspace.sheets);
 
-            const defaultTab =
-              fbWorkspace.sheets.find((t) => {
-                const lower = t.title.trim().toLowerCase();
-                return lower === 'rekapitulasi' || lower === 'rekap';
-              }) ?? fbWorkspace.sheets[0];
+              const currentSelectedMonths = selectedMonthsRef.current;
+              const validMonths = currentSelectedMonths.filter((m) =>
+                fbWorkspace.sheets.some((t) => t.title === m)
+              );
+              const currentSelected = selectedSheetTitleRef.current;
+              const defaultTab =
+                (validMonths.length > 0
+                  ? fbWorkspace.sheets.find((t) => t.title === validMonths[0])
+                  : undefined) ??
+                (currentSelected
+                  ? fbWorkspace.sheets.find((t) => t.title === currentSelected)
+                  : undefined) ??
+                fbWorkspace.sheets.find((t) => {
+                  const lower = t.title.trim().toLowerCase();
+                  return lower === 'rekapitulasi' || lower === 'rekap';
+                }) ??
+                fbWorkspace.sheets[0];
 
-            if (defaultTab) {
-              setSelectedSheetTitle(defaultTab.title);
-              setRawValues(fbWorkspace.valuesByTitle[defaultTab.title] ?? []);
+              if (validMonths.length > 0) {
+                selectedMonthsRef.current = validMonths;
+                setSelectedMonths(validMonths);
+              }
+
+              if (defaultTab) {
+                selectedSheetTitleRef.current = defaultTab.title;
+                setSelectedSheetTitle(defaultTab.title);
+                setRawValues(fbWorkspace.valuesByTitle[defaultTab.title] ?? []);
+              }
+              setLastSyncedAt(new Date());
+              void pushSnapshotToServer({
+                spreadsheetId: fbWorkspace.spreadsheetId,
+                title: fbWorkspace.title,
+                webViewLink: fbWorkspace.webViewLink,
+                modifiedTime: fbWorkspace.modifiedTime,
+                sheets: fbWorkspace.sheets,
+                valuesByTitle: fbWorkspace.valuesByTitle,
+              });
             }
-            setLastSyncedAt(new Date());
-            void pushSnapshotToServer({
-              spreadsheetId: fbWorkspace.spreadsheetId,
-              title: fbWorkspace.title,
-              webViewLink: fbWorkspace.webViewLink,
-              modifiedTime: fbWorkspace.modifiedTime,
-              sheets: fbWorkspace.sheets,
-              valuesByTitle: fbWorkspace.valuesByTitle,
-            });
+          } catch {
+            // Non-fatal fallback
           }
-        } catch {
-          // Non-fatal fallback
+        }
+        if (!recovered && !cancelled) {
+          await connectPublicSpreadsheetLink(DEFAULT_MPP_SPREADSHEET_ID);
         }
       }
 
@@ -980,17 +975,25 @@ export default function App() {
       cancelled = true;
     };
   }, [
-    singleAuth,
     needsAuth,
     firebaseUser,
     loadFromServerSync,
+    connectPublicSpreadsheetLink,
     discoverAndLoadSpreadsheet,
     pushSnapshotToServer,
   ]);
 
-  // Handle period/sheet switching
+  // Handle period/sheet switching (single non-month sheet such as Rekapitulasi)
   const handleSelectSheetTab = async (title: string) => {
-    if (!activeFile?.id || title === selectedSheetTitle) return;
+    if (
+      !activeFile?.id ||
+      (title === selectedSheetTitleRef.current && selectedMonthsRef.current.length === 0)
+    ) {
+      return;
+    }
+    selectedMonthsRef.current = [];
+    setSelectedMonths([]);
+    selectedSheetTitleRef.current = title;
     setSelectedSheetTitle(title);
     setFilters(INITIAL_FILTERS);
     lastValuesHashRef.current = '';
@@ -1022,6 +1025,105 @@ export default function App() {
       setRekapRawValues(serverValuesByTitle[rekapPetugasTitle]);
     }
     void loadFromServerSync(true, true);
+  };
+
+  // Handle multi-month checkbox selection
+  const applyMonthSelection = async (nextMonthsRaw: string[]) => {
+    if (!activeFile?.id) return;
+
+    const orderedMonthTabs = sheetTabs
+      .filter((t) => t.kind === 'month')
+      .sort((a, b) => (a.monthOrder ?? a.index) - (b.monthOrder ?? b.index));
+    const orderMap = new Map(orderedMonthTabs.map((t, idx) => [t.title, idx]));
+
+    const nextMonths = Array.from(new Set(nextMonthsRaw))
+      .filter((title) => orderMap.has(title))
+      .sort((a, b) => (orderMap.get(a) ?? 0) - (orderMap.get(b) ?? 0));
+
+    if (nextMonths.length === 0) {
+      const rekapFallback =
+        sheetTabs.find((t) => {
+          const lower = t.title.trim().toLowerCase();
+          return (
+            lower === 'rekapitulasi' ||
+            lower === 'rekap' ||
+            (t.kind === 'rekapitulasi' && !lower.includes('petugas'))
+          );
+        }) ??
+        sheetTabs.find((t) => t.kind === 'rekapitulasi') ??
+        sheetTabs[0];
+      if (rekapFallback) {
+        await handleSelectSheetTab(rekapFallback.title);
+      } else {
+        selectedMonthsRef.current = [];
+        setSelectedMonths([]);
+      }
+      return;
+    }
+
+    const wasMonthly = selectedMonthsRef.current.length > 0;
+    selectedMonthsRef.current = nextMonths;
+    setSelectedMonths(nextMonths);
+
+    const primaryTitle = nextMonths[0];
+    selectedSheetTitleRef.current = primaryTitle;
+    setSelectedSheetTitle(primaryTitle);
+
+    if (!wasMonthly) {
+      setFilters(INITIAL_FILTERS);
+    } else {
+      setFilters((prev) => ({
+        ...prev,
+        statusPetugas: 'all',
+        statusPks: 'all',
+      }));
+    }
+
+    const primaryValues = serverValuesByTitle[primaryTitle] ?? [];
+    lastValuesHashRef.current = JSON.stringify(primaryValues);
+    setRawValues(primaryValues);
+
+    if (oauthDirectReadableRef.current && !needsAuth) {
+      const missingMonths = nextMonths.filter((m) => !serverValuesByTitle[m]);
+      if (missingMonths.length > 0) {
+        const token = await getAccessToken();
+        if (token) {
+          const rekapPetugasTitle =
+            sheetTabs.find((t) => {
+              const lower = t.title.trim().toLowerCase();
+              return (lower.includes('rekap') && lower.includes('petugas')) || lower === 'petugas';
+            })?.title ||
+            sheetTabs.find((t) => t.kind === 'rekapitulasi')?.title;
+
+          for (const mTitle of missingMonths) {
+            await fetchSheetContent(token, activeFile.id, mTitle, true, rekapPetugasTitle);
+          }
+          return;
+        }
+      }
+    }
+
+    void loadFromServerSync(true, true);
+  };
+
+  const handleToggleMonth = (monthTitle: string) => {
+    const current = selectedMonthsRef.current;
+    const next = current.includes(monthTitle)
+      ? current.filter((m) => m !== monthTitle)
+      : [...current, monthTitle];
+    void applyMonthSelection(next);
+  };
+
+  const handleSelectAllMonths = () => {
+    const allMonthTitles = sheetTabs
+      .filter((t) => t.kind === 'month')
+      .map((t) => t.title);
+    if (allMonthTitles.length === 0) return;
+    void applyMonthSelection(allMonthTitles);
+  };
+
+  const handleClearMonthsToRekap = () => {
+    void applyMonthSelection([]);
   };
 
   // Manual sync
@@ -1059,8 +1161,13 @@ export default function App() {
               return (lower.includes('rekap') && lower.includes('petugas')) || lower === 'petugas';
             })?.title ||
             structure.sheets.find((s) => s.kind === 'rekapitulasi')?.title;
+          const activeMonths = selectedMonthsRef.current.filter((m) =>
+            structure.sheets.some((s) => s.title === m)
+          );
+          const activeSelected = selectedSheetTitleRef.current;
           const targetTitle =
-            structure.sheets.find((s) => s.title === selectedSheetTitle)?.title ||
+            (activeMonths.length > 0 ? activeMonths[0] : undefined) ||
+            structure.sheets.find((s) => s.title === activeSelected)?.title ||
             structure.sheets.find((s) => {
               const lower = s.title.trim().toLowerCase();
               return (
@@ -1073,23 +1180,32 @@ export default function App() {
             structure.sheets[0]?.title;
 
           if (targetTitle) {
-            if (targetTitle !== selectedSheetTitle) {
+            if (targetTitle !== activeSelected) {
+              selectedSheetTitleRef.current = targetTitle;
               setSelectedSheetTitle(targetTitle);
             }
-            const collected = await fetchSheetContent(
-              token,
-              activeFile.id,
-              targetTitle,
-              true,
-              rekapSheetTitle,
-              {
-                title: structure.title || meta?.name || 'MPP Semesta',
-                webViewLink: structure.spreadsheetUrl || meta?.webViewLink,
-                modifiedTime: meta?.modifiedTime,
-                sheets: structure.sheets,
+            const collected: Record<string, string[][]> = {};
+            const tabsToFetch =
+              activeMonths.length > 1 ? activeMonths : [targetTitle];
+            for (const tabTitle of tabsToFetch) {
+              const tabCollected = await fetchSheetContent(
+                token,
+                activeFile.id,
+                tabTitle,
+                true,
+                rekapSheetTitle,
+                {
+                  title: structure.title || meta?.name || 'MPP Semesta',
+                  webViewLink: structure.spreadsheetUrl || meta?.webViewLink,
+                  modifiedTime: meta?.modifiedTime,
+                  sheets: structure.sheets,
+                }
+              );
+              if (tabCollected) {
+                Object.assign(collected, tabCollected);
               }
-            );
-            if (collected) {
+            }
+            if (Object.keys(collected).length > 0) {
               void syncRemainingTabsToServer(
                 token,
                 {
@@ -1131,13 +1247,12 @@ export default function App() {
     handleApiError,
     loadFromServerSync,
     needsAuth,
-    selectedSheetTitle,
     syncRemainingTabsToServer,
   ]);
 
   // Automatic background polling & window focus refresh (works for both OAuth owner & server-synced users)
   useEffect(() => {
-    if (!singleAuth || !autoSyncEnabled || !activeFile?.id || !selectedSheetTitle) {
+    if (!autoSyncEnabled || !activeFile?.id || !selectedSheetTitle) {
       return;
     }
 
@@ -1181,21 +1296,31 @@ export default function App() {
               })?.title ||
               updatedSheets.find((t) => t.kind === 'rekapitulasi')?.title;
 
-            const collected = await fetchSheetContent(
-              token,
-              activeFileIdRef.current,
-              selectedSheetTitle,
-              true,
-              rekapTitle,
-              {
-                title: updatedTitle,
-                webViewLink: updatedLink,
-                modifiedTime: meta?.modifiedTime ?? lastModifiedRef.current,
-                sheets: updatedSheets,
+            const tabsToRefresh =
+              selectedMonthsRef.current.length > 0
+                ? selectedMonthsRef.current
+                : [selectedSheetTitle];
+            const collected: Record<string, string[][]> = {};
+            for (const tabTitle of tabsToRefresh) {
+              const tabCollected = await fetchSheetContent(
+                token,
+                activeFileIdRef.current,
+                tabTitle,
+                true,
+                rekapTitle,
+                {
+                  title: updatedTitle,
+                  webViewLink: updatedLink,
+                  modifiedTime: meta?.modifiedTime ?? lastModifiedRef.current,
+                  sheets: updatedSheets,
+                }
+              );
+              if (tabCollected) {
+                Object.assign(collected, tabCollected);
               }
-            );
+            }
 
-            if (modifiedChanged && collected) {
+            if (modifiedChanged && Object.keys(collected).length > 0) {
               void syncRemainingTabsToServer(
                 token,
                 {
@@ -1236,7 +1361,6 @@ export default function App() {
       document.removeEventListener('visibilitychange', onFocus);
     };
   }, [
-    singleAuth,
     needsAuth,
     autoSyncEnabled,
     activeFile?.id,
@@ -1266,38 +1390,6 @@ export default function App() {
     } finally {
       setIsLoggingIn(false);
     }
-  };
-
-  const handleLogout = async () => {
-    if (singleAuth?.token) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${singleAuth.token}`,
-        },
-      }).catch(() => {});
-    }
-    setSingleAuth(null);
-    await logout();
-    oauthDirectReadableRef.current = false;
-    hasServerDataRef.current = false;
-    hasFirestoreEntriesSnapshotRef.current = false;
-    didBootstrapCloudCredRef.current = false;
-    setSyncSourceMode(null);
-    setServerValuesByTitle({});
-    setUser(null);
-    setFirebaseUser(null);
-    setFirestoreManualEntries([]);
-    setServerManualEntries([]);
-    setCloudCredential(null);
-    setIsAuthModalOpen(false);
-    setFirestoreMappingsByKey({});
-    setNeedsAuth(true);
-    setActiveFile(null);
-    setSheetTabs([]);
-    setRawValues([]);
-    setRekapRawValues([]);
-    setFilters(INITIAL_FILTERS);
   };
 
   // Organize sheet tabs into Rekapitulasi (All), Monthly tabs, and Other tabs
@@ -1336,22 +1428,108 @@ export default function App() {
     () => sheetTabs.find((t) => t.title === selectedSheetTitle) ?? null,
     [sheetTabs, selectedSheetTitle]
   );
-  const isMonthlyMode = activeTab?.kind === 'month';
+  const isMonthlyMode = selectedMonths.length > 0 || activeTab?.kind === 'month';
 
-  // Parse active sheet values + merge manual Firestore entries for active sheet
+  const selectedMonthsLabel = useMemo(() => {
+    if (selectedMonths.length === 0) return selectedSheetTitle || 'Rekapitulasi';
+    if (selectedMonths.length === 1) return selectedMonths[0];
+    if (selectedMonths.length === 2) return `${selectedMonths[0]} & ${selectedMonths[1]}`;
+    if (monthlyTabs.length > 0 && selectedMonths.length === monthlyTabs.length) {
+      return `Semua Bulan (${selectedMonths.length} bulan)`;
+    }
+    return `${selectedMonths.length} Bulan (${selectedMonths.join(', ')})`;
+  }, [selectedMonths, selectedSheetTitle, monthlyTabs.length]);
+
+  const selectedMonthsCompactLabel = useMemo(() => {
+    if (selectedMonths.length === 0) return '';
+    if (selectedMonths.length === 1) return selectedMonths[0];
+    if (selectedMonths.length === 2) return `${selectedMonths[0]}, ${selectedMonths[1]}`;
+    return `${selectedMonths.length} Bulan Dipilih`;
+  }, [selectedMonths]);
+
+  // Parse active sheet(s) values + merge manual Firestore entries
   const parsedSheet: ParsedSheetResult = useMemo(() => {
+    if (selectedMonths.length > 0) {
+      const parsedList = selectedMonths.map((monthTitle) => {
+        const rows =
+          serverValuesByTitle[monthTitle] ??
+          (monthTitle === selectedSheetTitle ? rawValues : []);
+        let monthMappingOverride: Partial<ColumnMapping> = {};
+        if (activeFile?.id) {
+          const fbOverride = firestoreMappingsByKey[`${activeFile.id}_${monthTitle}`];
+          if (fbOverride) {
+            monthMappingOverride = fbOverride;
+          } else {
+            try {
+              const saved = localStorage.getItem(
+                getMappingStorageKey(activeFile.id, monthTitle)
+              );
+              if (saved) monthMappingOverride = JSON.parse(saved);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return parseSheetData(monthTitle, rows, monthMappingOverride, true);
+      });
+
+      const primaryParsed =
+        parsedList.find((p) => p.rawRows.length > 0) ?? parsedList[0];
+      const mergedRecords = parsedList.flatMap((p) => p.records);
+      const uniqueWarnings = Array.from(
+        new Set(parsedList.flatMap((p) => p.warnings))
+      );
+
+      return {
+        sheetTitle: selectedMonthsLabel,
+        headers: primaryParsed?.headers ?? [],
+        rawRows: primaryParsed?.rawRows ?? [],
+        mapping: primaryParsed?.mapping ?? {
+          headerRowIndex: 0,
+          wilayahCol: null,
+          mppNameCol: null,
+          mppCountCol: null,
+          transaksiCol: null,
+          statusPetugasCol: null,
+          statusPksCol: null,
+          jenisPesertaCol: null,
+          jenisLayananCol: null,
+          bulanCol: null,
+          pesertaBreakdownCols: [],
+          layananBreakdownCols: [],
+          petugasBreakdownCols: [],
+          pksBreakdownCols: [],
+        },
+        records: mergedRecords,
+        warnings: mergedRecords.length > 0 ? [] : uniqueWarnings,
+      };
+    }
+
     return parseSheetData(
       selectedSheetTitle || 'Rekapitulasi',
       rawValues,
       mappingOverride,
       isMonthlyMode
     );
-  }, [selectedSheetTitle, rawValues, mappingOverride, isMonthlyMode]);
+  }, [
+    selectedMonths,
+    selectedMonthsLabel,
+    serverValuesByTitle,
+    selectedSheetTitle,
+    rawValues,
+    activeFile?.id,
+    firestoreMappingsByKey,
+    mappingOverride,
+    isMonthlyMode,
+  ]);
 
   const activeManualRecords: MppRecord[] = useMemo(() => {
-    const activeTabTitle = selectedSheetTitle || 'Rekapitulasi';
+    const targetTitles =
+      selectedMonths.length > 0
+        ? new Set(selectedMonths)
+        : new Set([selectedSheetTitle || 'Rekapitulasi']);
     return manualEntries
-      .filter((entry) => entry.sheetTitle === activeTabTitle)
+      .filter((entry) => targetTitles.has(entry.sheetTitle))
       .map((entry, idx) => ({
         id: entry.entryId,
         rowIndex: 100000 + idx,
@@ -1363,6 +1541,7 @@ export default function App() {
         statusPks: entry.statusPks,
         jenisPeserta: entry.jenisPeserta,
         jenisLayanan: entry.jenisLayanan,
+        bulan: entry.sheetTitle,
         pesertaBreakdown: { [entry.jenisPeserta]: entry.jumlahTransaksi },
         layananBreakdown: { [entry.jenisLayanan]: entry.jumlahTransaksi },
         petugasBreakdown: { [entry.statusPetugas]: 1 },
@@ -1378,7 +1557,7 @@ export default function App() {
           entry.catatan,
         ],
       }));
-  }, [manualEntries, selectedSheetTitle]);
+  }, [manualEntries, selectedMonths, selectedSheetTitle]);
 
   const combinedRecords = useMemo(() => {
     if (activeManualRecords.length === 0) return parsedSheet.records;
@@ -1882,24 +2061,73 @@ export default function App() {
   ]);
 
   const handleCreateManualEntry = async (input: MppManualEntryInput) => {
-    if (!firebaseUser) {
-      throw new Error('Silakan hubungkan akun Google untuk menyimpan ke Firebase.');
+    if (firebaseUser?.emailVerified) {
+      await createManualEntry(firebaseUser, input);
+      return;
     }
-    await createManualEntry(firebaseUser, input);
+    const res = await fetch('/api/sheets/manual-entries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      manualEntries?: MppManualEntryDoc[];
+    };
+    if (!res.ok) {
+      throw new Error(payload.error || 'Gagal menyimpan entri manual ke server.');
+    }
+    if (Array.isArray(payload.manualEntries)) {
+      setServerManualEntries(payload.manualEntries);
+    }
+    if (!activeFileIdRef.current) {
+      await loadFromServerSync(true, true);
+    }
   };
 
   const handleUpdateManualEntry = async (entryId: string, input: MppManualEntryInput) => {
-    if (!firebaseUser) {
-      throw new Error('Silakan hubungkan akun Google untuk memperbarui data.');
+    if (firebaseUser?.emailVerified) {
+      await updateManualEntry(firebaseUser, entryId, input);
+      return;
     }
-    await updateManualEntry(firebaseUser, entryId, input);
+    const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      manualEntries?: MppManualEntryDoc[];
+    };
+    if (!res.ok) {
+      throw new Error(payload.error || 'Gagal memperbarui entri manual di server.');
+    }
+    if (Array.isArray(payload.manualEntries)) {
+      setServerManualEntries(payload.manualEntries);
+    }
   };
 
   const handleDeleteManualEntry = async (entryId: string) => {
-    if (!firebaseUser) {
-      throw new Error('Silakan hubungkan akun Google untuk menghapus data.');
+    if (firebaseUser?.emailVerified) {
+      await deleteManualEntry(firebaseUser, entryId);
+      return;
     }
-    await deleteManualEntry(firebaseUser, entryId);
+    const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
+      method: 'DELETE',
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      manualEntries?: MppManualEntryDoc[];
+    };
+    if (!res.ok) {
+      throw new Error(payload.error || 'Gagal menghapus entri manual dari server.');
+    }
+    if (Array.isArray(payload.manualEntries)) {
+      setServerManualEntries(payload.manualEntries);
+    }
   };
 
   const handleSelectCustomSpreadsheet = async (spreadsheetId: string) => {
@@ -1915,59 +2143,10 @@ export default function App() {
     await connectPublicSpreadsheetLink(spreadsheetId);
   };
 
-  const handleGoogleSignInForLoginScreen = async (): Promise<User | null> => {
-    const result = await googleSignIn();
-    setUser(result.user);
-    setFirebaseUser(result.user);
-    setNeedsAuth(false);
-    return result.user;
-  };
-
-  const handleSaveCloudCredential = async (nextUsername: string, nextPassword: string) => {
-    if (!firebaseUser || !firebaseUser.emailVerified) {
-      throw new Error(
-        'Akun Google terverifikasi diperlukan untuk menyimpan kredensial ke Cloud Firestore.'
-      );
-    }
-    const saved = await saveAuthCredentialToFirestore(firebaseUser, nextUsername, nextPassword);
-    setCloudCredential(saved);
-    const idToken = await firebaseUser.getIdToken();
-    const syncRes = await fetch('/api/auth/sync-cloud-credential', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(singleAuth?.token ? { Authorization: `Bearer ${singleAuth.token}` } : {}),
-      },
-      body: JSON.stringify({
-        firebaseIdToken: idToken,
-        username: saved.username,
-        passwordSalt: saved.passwordSalt,
-        passwordHash: saved.passwordHash,
-        hashAlgorithm: saved.hashAlgorithm,
-        iterations: saved.iterations,
-      }),
-    });
-    if (!syncRes.ok) {
-      throw new Error(
-        'Kredensial tersimpan di Cloud Firestore, tetapi gagal disinkronkan ke sesi server.'
-      );
-    }
-    setSingleAuth((prev) => (prev ? { ...prev, username: saved.username } : prev));
-  };
-
-  // Single-Login Gate
-  if (!singleAuth) {
-    return (
-      <SingleLoginScreen
-        onLoginSuccess={(session) => setSingleAuth(session)}
-        firebaseUser={firebaseUser}
-        onGoogleSyncRequest={handleGoogleSignInForLoginScreen}
-      />
-    );
-  }
-
   const activePeriodLabel =
-    selectedSheetTitle === rekapTab?.title
+    selectedMonths.length > 0
+      ? selectedMonthsLabel
+      : selectedSheetTitle === rekapTab?.title
       ? `Semua Data (${selectedSheetTitle})`
       : selectedSheetTitle || 'Memuat Sheet';
 
@@ -1981,14 +2160,14 @@ export default function App() {
         />
       )}
 
-      {/* Left Executive Navy Sidebar (256px) */}
+      {/* Left Executive Navy Sidebar (256px, viewport-height sticky with internal scroll) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-gradient-to-b from-[#0D2546] via-[#091B34] to-[#061224] text-slate-200 border-r border-white/10 shadow-[8px_0_28px_-6px_rgba(7,19,38,0.48)] flex flex-col justify-between transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-64 h-dvh bg-gradient-to-b from-[#0D2546] via-[#091B34] to-[#061224] text-slate-200 border-r border-white/10 shadow-[8px_0_28px_-6px_rgba(7,19,38,0.48)] flex flex-col justify-between transition-transform duration-200 lg:sticky lg:top-0 lg:h-dvh lg:self-start lg:shrink-0 lg:translate-x-0 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="flex flex-col min-h-0 flex-1">
-          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2 bg-gradient-to-r from-white/[0.05] to-transparent">
+        <div className="flex flex-col min-h-0 flex-1 overflow-hidden">
+          <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between gap-2 bg-gradient-to-r from-white/[0.05] to-transparent shrink-0">
             <div className="bg-white rounded-xl px-3 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,1),inset_0_-2px_0_rgba(203,213,225,0.65),0_8px_18px_-4px_rgba(0,0,0,0.42)] flex items-center justify-center flex-1 min-w-0">
               <img
                 src={KOMPAS_MPP_LOGO}
@@ -2007,7 +2186,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="p-4 space-y-6 overflow-y-auto flex-1">
+          <div className="p-4 space-y-6 overflow-y-auto overscroll-contain flex-1 min-h-0">
             {/* Primary Navigation */}
             <nav className="space-y-1">
               <div className="px-2 pb-1.5 text-xs font-medium text-slate-400">
@@ -2084,25 +2263,93 @@ export default function App() {
               )}
 
               {monthlyTabs.length > 0 && (
-                <div className="pt-2 space-y-0.5">
-                  <div className="px-2 py-1 text-xs text-slate-400">Per Bulan</div>
-                  {monthlyTabs.map((tab) => (
-                    <button
-                      key={tab.sheetId}
-                      type="button"
-                      onClick={() => {
-                        void handleSelectSheetTab(tab.title);
-                        setMobileNavOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-3 py-1.5 text-sm rounded-lg transition-all cursor-pointer ${
-                        selectedSheetTitle === tab.title
-                          ? 'bg-gradient-to-r from-sky-600 to-blue-600 text-white font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.28),inset_0_-1.5px_0_rgba(0,0,0,0.25),0_6px_14px_-4px_rgba(2,132,199,0.45)]'
-                          : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                <div className="pt-2 space-y-1.5">
+                  <div className="flex items-center justify-between px-2 py-0.5">
+                    <span className="text-xs text-slate-400">Per Bulan (Centang)</span>
+                    {selectedMonths.length > 0 && (
+                      <span className="font-mono text-[11px] font-semibold text-sky-300 tabular-nums">
+                        {selectedMonths.length}/{monthlyTabs.length}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    id="sidebar-month-select"
+                    aria-expanded={sidebarMonthMenuOpen}
+                    onClick={() => setSidebarMonthMenuOpen((prev) => !prev)}
+                    title={selectedMonths.length > 0 ? selectedMonths.join(', ') : 'Pilih satu atau lebih bulan'}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm rounded-lg border transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-sky-400/60 ${
+                      selectedMonths.length > 0
+                        ? 'bg-gradient-to-r from-sky-600 to-blue-600 border-sky-400/50 text-white font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_6px_14px_-4px_rgba(2,132,199,0.45)]'
+                        : 'bg-[#0B1E38] border-white/15 text-slate-200 hover:bg-white/10 hover:border-white/25'
+                    }`}
+                  >
+                    <span className="truncate">
+                      {selectedMonths.length > 0
+                        ? selectedMonthsCompactLabel
+                        : `Pilih Bulan (${monthlyTabs.length})`}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 shrink-0 text-slate-200 transition-transform duration-150 ${
+                        sidebarMonthMenuOpen ? 'rotate-180' : ''
                       }`}
-                    >
-                      <span className="truncate">{tab.title}</span>
-                    </button>
-                  ))}
+                    />
+                  </button>
+
+                  {sidebarMonthMenuOpen && (
+                    <div className="rounded-lg bg-[#08172C] border border-white/15 p-2 space-y-1.5 shadow-inner">
+                      <div className="flex items-center justify-between gap-2 px-1 pb-1.5 border-b border-white/10 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={handleSelectAllMonths}
+                          className="text-teal-300 hover:text-teal-200 font-medium cursor-pointer"
+                        >
+                          Pilih Semua
+                        </button>
+                        {selectedMonths.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleClearMonthsToRekap}
+                            className="text-slate-400 hover:text-white cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-52 overflow-y-auto overscroll-contain space-y-0.5 pr-0.5">
+                        {monthlyTabs.map((tab) => {
+                          const isChecked = selectedMonths.includes(tab.title);
+                          return (
+                            <label
+                              key={tab.sheetId}
+                              className={`flex items-center gap-2.5 px-2 py-1.5 rounded-md text-xs transition-colors cursor-pointer select-none ${
+                                isChecked
+                                  ? 'bg-sky-500/20 text-white font-medium'
+                                  : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => handleToggleMonth(tab.title)}
+                                className="sr-only"
+                              />
+                              <span
+                                className={`w-4 h-4 rounded-xs border flex items-center justify-center shrink-0 transition-colors ${
+                                  isChecked
+                                    ? 'bg-sky-500 border-sky-400 text-white'
+                                    : 'border-slate-500 bg-[#0B1E38]'
+                                }`}
+                              >
+                                {isChecked && <Check className="w-3 h-3 stroke-[2.5]" />}
+                              </span>
+                              <span className="truncate">{tab.title}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2133,7 +2380,7 @@ export default function App() {
         </div>
 
         {/* Bottom Source & Account Section */}
-        <div className="p-4 border-t border-white/10 space-y-3 bg-[#07162B]">
+        <div className="p-4 border-t border-white/10 space-y-3 bg-[#07162B] shrink-0">
           <div className="space-y-1.5 text-xs">
             <div className="flex items-center justify-between text-slate-400">
               <span>Sumber</span>
@@ -2158,7 +2405,7 @@ export default function App() {
             </label>
           </div>
 
-          <div className="space-y-2 pt-1">
+          <div className="pt-1">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -2180,39 +2427,19 @@ export default function App() {
                 </a>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setIsAuthModalOpen(true)}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-100 bg-white/10 border border-white/15 rounded-md hover:bg-white/15 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <KeyRound className="w-3.5 h-3.5 text-amber-300" />
-              Akun Login (Cloud)
-            </button>
           </div>
 
-          <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">
-                {singleAuth.username}
-              </div>
-              <div className="text-xs text-slate-400 truncate">
-                {syncSourceMode === 'oauth'
-                  ? user?.email || 'Google Terhubung'
-                  : syncSourceMode === 'server_live'
-                  ? 'Sinkronisasi Server Live'
-                  : activeFile
-                  ? 'Data Sinkronisasi Server'
-                  : user?.email || 'Belum terhubung'}
-              </div>
+          <div className="pt-2 border-t border-white/10">
+            <div className="text-xs font-semibold text-white truncate">Akses Langsung Aktif</div>
+            <div className="text-xs text-slate-400 truncate">
+              {syncSourceMode === 'oauth'
+                ? user?.email || 'Google Terhubung'
+                : syncSourceMode === 'server_live'
+                ? 'Sinkronisasi Server Live'
+                : activeFile
+                ? 'Data Sinkronisasi Server'
+                : 'Siap dihubungkan ke sumber data'}
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              title="Keluar sesi"
-              className="p-1.5 text-slate-400 hover:text-rose-300 rounded cursor-pointer shrink-0 transition-colors"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
           </div>
         </div>
       </aside>
@@ -2258,22 +2485,14 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() =>
-                !activeFile && needsAuth ? void handleLogin() : void handleManualSync()
-              }
+              onClick={() => void handleManualSync()}
               disabled={isSyncing || isInitialLoading || isLoggingIn || isConnectingPublic}
               className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-gradient-to-r from-teal-700 to-emerald-600 hover:from-teal-600 hover:to-emerald-500 disabled:opacity-60 rounded-lg cursor-pointer whitespace-nowrap shrink-0 btn-3d-primary"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`}
               />
-              {!activeFile && needsAuth
-                ? isLoggingIn
-                  ? 'Menghubungkan...'
-                  : 'Hubungkan'
-                : isSyncing
-                ? 'Menyinkronkan...'
-                : 'Sinkronkan'}
+              {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan'}
             </button>
           </div>
         </header>
@@ -2289,48 +2508,145 @@ export default function App() {
                 : 'lg:grid-cols-5'
             } gap-3`}
           >
-            {/* Period / Month Selector */}
-            <div>
+            {/* Period / Multi-Month Selector */}
+            <div ref={toolbarPeriodMenuRef} className="relative">
               <label
                 htmlFor="filter-periode"
                 className="block text-xs font-medium text-slate-500 mb-1"
               >
                 Periode / Sheet
               </label>
-              <div className="relative">
+              <button
+                type="button"
+                id="filter-periode"
+                aria-expanded={toolbarPeriodMenuOpen}
+                disabled={sheetTabs.length === 0}
+                onClick={() => setToolbarPeriodMenuOpen((prev) => !prev)}
+                title={selectedMonths.length > 0 ? selectedMonths.join(', ') : activePeriodLabel}
+                className="w-full flex items-center justify-between gap-2 pl-8 pr-2.5 py-1.5 text-sm text-left bg-slate-50 border border-slate-200/90 rounded-md focus:outline-none focus:border-teal-600 focus:bg-white disabled:opacity-50 cursor-pointer input-3d relative"
+              >
                 <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <select
-                  id="filter-periode"
-                  value={selectedSheetTitle}
-                  onChange={(e) => void handleSelectSheetTab(e.target.value)}
-                  disabled={sheetTabs.length === 0}
-                  className="w-full pl-8 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200/90 rounded-md focus:outline-none focus:border-teal-600 focus:bg-white input-3d"
-                >
+                <span className="truncate text-slate-800 font-medium">
+                  {selectedMonths.length > 0
+                    ? selectedMonthsCompactLabel
+                    : activePeriodLabel}
+                </span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform duration-150 ${
+                    toolbarPeriodMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {toolbarPeriodMenuOpen && sheetTabs.length > 0 && (
+                <div className="absolute left-0 right-0 sm:min-w-[260px] mt-1.5 z-40 bg-white border border-slate-200 rounded-xl shadow-[0_14px_34px_-8px_rgba(15,23,42,0.22)] p-2.5 space-y-2">
                   {rekapTab && (
-                    <option value={rekapTab.title}>
-                      Semua Data ({rekapTab.title})
-                    </option>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleSelectSheetTab(rekapTab.title);
+                        setToolbarPeriodMenuOpen(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 text-xs rounded-lg transition-colors cursor-pointer ${
+                        selectedMonths.length === 0 && selectedSheetTitle === rekapTab.title
+                          ? 'bg-emerald-50 text-emerald-900 font-semibold ring-1 ring-emerald-200'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="truncate">Semua Data ({rekapTab.title})</span>
+                      {selectedMonths.length === 0 && selectedSheetTitle === rekapTab.title && (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                    </button>
                   )}
+
                   {monthlyTabs.length > 0 && (
-                    <optgroup label="Data Per Bulan">
-                      {monthlyTabs.map((tab) => (
-                        <option key={tab.sheetId} value={tab.title}>
-                          {tab.title}
-                        </option>
-                      ))}
-                    </optgroup>
+                    <div className="pt-1 border-t border-slate-100 space-y-1.5">
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          Data Per Bulan (Bisa &gt; 1)
+                        </span>
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={handleSelectAllMonths}
+                            className="text-teal-700 hover:text-teal-900 font-medium cursor-pointer"
+                          >
+                            Semua
+                          </button>
+                          {selectedMonths.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleClearMonthsToRekap}
+                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto overscroll-contain space-y-0.5 pr-0.5">
+                        {monthlyTabs.map((tab) => {
+                          const isChecked = selectedMonths.includes(tab.title);
+                          return (
+                            <label
+                              key={tab.sheetId}
+                              className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer select-none ${
+                                isChecked
+                                  ? 'bg-sky-50 text-sky-900 font-semibold'
+                                  : 'text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => handleToggleMonth(tab.title)}
+                                className="sr-only"
+                              />
+                              <span
+                                className={`w-4 h-4 rounded-xs border flex items-center justify-center shrink-0 transition-colors ${
+                                  isChecked
+                                    ? 'bg-sky-600 border-sky-600 text-white'
+                                    : 'border-slate-300 bg-white'
+                                }`}
+                              >
+                                {isChecked && <Check className="w-3 h-3 stroke-[2.5]" />}
+                              </span>
+                              <span className="truncate">{tab.title}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
+
                   {otherTabs.length > 0 && (
-                    <optgroup label="Sheet Lainnya">
+                    <div className="pt-1 border-t border-slate-100 space-y-0.5">
+                      <div className="px-1 text-[11px] font-semibold text-slate-500">
+                        Sheet Lainnya
+                      </div>
                       {otherTabs.map((tab) => (
-                        <option key={tab.sheetId} value={tab.title}>
-                          {tab.title}
-                        </option>
+                        <button
+                          key={tab.sheetId}
+                          type="button"
+                          onClick={() => {
+                            void handleSelectSheetTab(tab.title);
+                            setToolbarPeriodMenuOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg transition-colors cursor-pointer ${
+                            selectedMonths.length === 0 && selectedSheetTitle === tab.title
+                              ? 'bg-sky-50 text-sky-900 font-semibold'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="truncate">{tab.title}</span>
+                        </button>
                       ))}
-                    </optgroup>
+                    </div>
                   )}
-                </select>
-              </div>
+                </div>
+              )}
             </div>
 
             {/* Wilayah Kerja / Nama KC Filter */}
@@ -2635,12 +2951,11 @@ export default function App() {
                       Hubungkan Google Spreadsheet MPP Semesta
                     </h2>
                     <p className="text-sm text-slate-600 mt-2 leading-relaxed">
-                      Anda telah masuk sebagai{' '}
-                      <span className="font-semibold text-slate-900">{singleAuth.username}</span>.
-                      Hubungkan sumber data{' '}
-                      <span className="font-semibold text-slate-900">MPP Semesta</span> sekali
-                      melalui akun Google pemilik atau tautan berbagi agar semua pengguna dapat
-                      melihat dashboard yang sinkron otomatis.
+                      Dashboard dapat langsung diakses tanpa login. Tempel tautan berbagi Google
+                      Spreadsheet{' '}
+                      <span className="font-semibold text-slate-900">MPP Semesta</span> di bawah
+                      (atau hubungkan akun Google pemilik secara opsional) agar seluruh data
+                      tersinkron otomatis.
                     </p>
                   </div>
 
@@ -2752,7 +3067,7 @@ export default function App() {
                           {summary.totalWilayahKerja.toLocaleString('id-ID')}
                         </div>
                         <div className="mt-2 text-xs text-slate-600">
-                          Rekapitulasi bulan {selectedSheetTitle}
+                          Rekapitulasi bulan {selectedMonthsLabel}
                         </div>
                       </div>
                       <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-700 text-white flex items-center justify-center shrink-0 icon-3d">
@@ -2790,7 +3105,7 @@ export default function App() {
                             .toLocaleString('id-ID')}
                         </div>
                         <div className="mt-2 text-xs text-slate-600">
-                          10 kategori layanan bulan {selectedSheetTitle}
+                          10 kategori layanan bulan {selectedMonthsLabel}
                         </div>
                       </div>
                       <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-700 text-white flex items-center justify-center shrink-0 icon-3d">
@@ -2914,14 +3229,14 @@ export default function App() {
                 {/* View-specific content */}
                 {activeView === 'overview' && (
                   <div className="space-y-6">
-                    {/* Row 1: Jenis Peserta & Jenis Layanan */}
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+                    {/* Row 1 & 2: Jenis Peserta & Jenis Layanan (2 rows, full width, natural height) */}
+                    <div className="grid grid-cols-1 gap-6">
                       <CategoryBreakdownPanel
                         title="Jenis Peserta"
                         subtitle={
                           rekapPesertaSummary.fromRekapBlock
                             ? `Rekapitulasi jumlah peserta (PBI/PBPU Pemda Kelas 3, PBPU, PPU)`
-                            : `Rekapitulasi jumlah peserta pada sheet ${selectedSheetTitle} (PBI/PBPU Pemda Kelas 3, PBPU, PPU)`
+                            : `Rekapitulasi jumlah peserta pada ${isMonthlyMode ? `bulan ${selectedMonthsLabel}` : `sheet ${selectedSheetTitle}`} (PBI/PBPU Pemda Kelas 3, PBPU, PPU)`
                         }
                         items={rekapPesertaSummary.items}
                         selectedValue={filters.jenisPeserta}
@@ -2935,7 +3250,7 @@ export default function App() {
                         subtitle={
                           rekapLayananSummary.fromRekapBlock
                             ? 'Rekapitulasi jenis layanan sesuai kolom spreadsheet'
-                            : `Rekapitulasi jenis layanan pada sheet ${selectedSheetTitle}`
+                            : `Rekapitulasi jenis layanan pada ${isMonthlyMode ? `bulan ${selectedMonthsLabel}` : `sheet ${selectedSheetTitle}`}`
                         }
                         items={rekapLayananSummary.items}
                         selectedValue={filters.jenisLayanan}
@@ -2970,7 +3285,11 @@ export default function App() {
                     {/* Row 3: Rincian Data Table */}
                     <DataTableView
                       records={filteredRecords}
-                      sheetTitle={selectedSheetTitle || 'Rekapitulasi'}
+                      sheetTitle={
+                        selectedMonths.length > 0
+                          ? selectedMonthsLabel
+                          : selectedSheetTitle || 'Rekapitulasi'
+                      }
                       searchQuery={filters.searchQuery}
                       onSearchChange={(q) =>
                         setFilters((prev) => ({ ...prev, searchQuery: q }))
@@ -3048,7 +3367,11 @@ export default function App() {
                 {activeView === 'table' && (
                   <DataTableView
                     records={filteredRecords}
-                    sheetTitle={selectedSheetTitle || 'Rekapitulasi'}
+                    sheetTitle={
+                      selectedMonths.length > 0
+                        ? selectedMonthsLabel
+                        : selectedSheetTitle || 'Rekapitulasi'
+                    }
                     searchQuery={filters.searchQuery}
                     onSearchChange={(q) =>
                       setFilters((prev) => ({ ...prev, searchQuery: q }))
@@ -3079,7 +3402,7 @@ export default function App() {
         googleEmail={user?.email ?? null}
       />
 
-      {/* Manual MPP Data Entry Modal (Cloud Firestore) */}
+      {/* Manual MPP Data Entry Modal */}
       <ManualEntryModal
         isOpen={isManualEntryModalOpen}
         onClose={() => setIsManualEntryModalOpen(false)}
@@ -3088,21 +3411,9 @@ export default function App() {
         wilayahOptions={filterOptions.wilayahOptions}
         entries={manualEntries}
         isFirebaseAuthenticated={Boolean(firebaseUser?.emailVerified)}
-        onRequireGoogleAuth={() => void handleLogin()}
         onCreateEntry={handleCreateManualEntry}
         onUpdateEntry={handleUpdateManualEntry}
         onDeleteEntry={handleDeleteManualEntry}
-      />
-
-      {/* Single Login Cloud Credential Modal */}
-      <AuthCredentialModal
-        isOpen={isAuthModalOpen}
-        onClose={() => setIsAuthModalOpen(false)}
-        cloudCredential={cloudCredential}
-        currentUsername={singleAuth.username}
-        isFirebaseAuthenticated={Boolean(firebaseUser?.emailVerified)}
-        onRequireGoogleAuth={() => void handleLogin()}
-        onSaveCredential={handleSaveCloudCredential}
       />
     </div>
   );
