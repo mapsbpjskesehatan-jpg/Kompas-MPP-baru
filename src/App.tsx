@@ -2954,7 +2954,7 @@ export default function App() {
         </div>
 
         {/* Main Viewport */}
-        <main className="flex-1 px-6 py-6">
+        <main className="flex-1 min-w-0 px-4 sm:px-6 py-6">
           <div className="max-w-7xl mx-auto space-y-6">
             {/* Strategic Executive Banner */}
             <section className="relative overflow-hidden hero-3d text-white rounded-2xl p-6 flex flex-wrap items-center justify-between gap-6">
