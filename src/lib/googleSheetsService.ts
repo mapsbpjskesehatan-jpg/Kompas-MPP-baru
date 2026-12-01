@@ -315,3 +315,205 @@ export async function getSheetValues(
 
   return data.values ?? [];
 }
+
+function parseCsvRows(csvText: string): string[][] {
+  const text = csvText.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') {
+        i += 1;
+      }
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+function decodeJsStringLiteral(escaped: string): string {
+  try {
+    return JSON.parse(`"${escaped.replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`) as string;
+  } catch {
+    return escaped;
+  }
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+export interface DirectPublicSpreadsheetResult {
+  spreadsheetId: string;
+  title: string;
+  webViewLink: string;
+  sheets: SheetTabInfo[];
+  valuesByTitle: Record<string, string[][]>;
+  syncedAt: string;
+}
+
+/**
+ * Fetches a publicly shared Google Spreadsheet ("Anyone with the link can view")
+ * directly from the browser via CORS-enabled Google Sheets endpoints (/htmlview + /gviz/tq).
+ * Works on static hosts (Vercel, Firebase Hosting, etc.) with zero backend required.
+ */
+export async function fetchPublicSpreadsheetDirect(
+  spreadsheetInput: string
+): Promise<DirectPublicSpreadsheetResult> {
+  const spreadsheetId = extractSpreadsheetIdFromInput(spreadsheetInput);
+  if (!spreadsheetId) {
+    throw new Error('Format link atau ID Google Spreadsheet tidak valid.');
+  }
+
+  const cacheBust = Date.now();
+  const htmlUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+    spreadsheetId
+  )}/htmlview?_t=${cacheBust}`;
+
+  const htmlRes = await fetch(htmlUrl, { mode: 'cors' });
+  if (htmlRes.status === 401 || htmlRes.status === 403 || htmlRes.status === 404) {
+    throw new Error(
+      'Spreadsheet masih bersifat Private atau tidak ditemukan. Ubah setelan Bagikan di Google Sheets menjadi "Siapa saja yang memiliki link dapat melihat".'
+    );
+  }
+  if (!htmlRes.ok) {
+    throw new Error(`Gagal mengakses Google Spreadsheet (HTTP ${htmlRes.status}).`);
+  }
+
+  const html = await htmlRes.text();
+  if (
+    html.includes('ServiceLogin') ||
+    html.includes('accounts.google.com/v3/signin') ||
+    html.includes('accounts.google.com/ServiceLogin')
+  ) {
+    throw new Error(
+      'Spreadsheet masih bersifat Private. Ubah setelan Bagikan di Google Sheets menjadi "Siapa saja yang memiliki link dapat melihat".'
+    );
+  }
+
+  const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+  const rawPageTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]).trim() : 'MPP Semesta';
+  const cleanTitle =
+    rawPageTitle.replace(/\s*-\s*Google (?:Sheets|Spreadsheet)\s*$/i, '').trim() || 'MPP Semesta';
+
+  const parsedTabs: Array<{ gid: number; title: string }> = [];
+  const seenTitles = new Set<string>();
+
+  const itemsRegex =
+    /items\.push\(\s*\{[\s\S]*?name:\s*"((?:[^"\\]|\\.)*)"[\s\S]*?gid:\s*"(\d+)"[\s\S]*?\}\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = itemsRegex.exec(html)) !== null) {
+    const tabTitle = decodeJsStringLiteral(match[1]).trim();
+    const gid = parseInt(match[2], 10);
+    if (tabTitle && !seenTitles.has(tabTitle)) {
+      seenTitles.add(tabTitle);
+      parsedTabs.push({ gid: Number.isFinite(gid) ? gid : parsedTabs.length, title: tabTitle });
+    }
+  }
+
+  if (parsedTabs.length === 0) {
+    const menuRegex = /id="sheet-button-(\d+)"[^>]*>\s*<a[^>]*>([^<]+)<\/a>/gi;
+    while ((match = menuRegex.exec(html)) !== null) {
+      const gid = parseInt(match[1], 10);
+      const tabTitle = decodeHtmlEntities(match[2]).trim();
+      if (tabTitle && !seenTitles.has(tabTitle)) {
+        seenTitles.add(tabTitle);
+        parsedTabs.push({ gid: Number.isFinite(gid) ? gid : parsedTabs.length, title: tabTitle });
+      }
+    }
+  }
+
+  if (parsedTabs.length === 0) {
+    parsedTabs.push({ gid: 0, title: 'Rekapitulasi' });
+  }
+
+  const tabs: SheetTabInfo[] = parsedTabs.map((t, idx) => {
+    const kind = classifySheetTab(t.title, idx);
+    const monthOrder = kind === 'month' ? extractMonthOrder(t.title) : undefined;
+    return {
+      sheetId: t.gid,
+      title: t.title,
+      index: idx,
+      kind,
+      monthOrder,
+    };
+  });
+
+  const valuesByTitle: Record<string, string[][]> = {};
+  const queue = [...tabs];
+  const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const tab = queue.shift();
+      if (!tab) break;
+      const csvUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+        spreadsheetId
+      )}/gviz/tq?tqx=out:csv&gid=${encodeURIComponent(String(tab.sheetId))}&_t=${cacheBust}`;
+      const csvRes = await fetch(csvUrl, { mode: 'cors' });
+      if (!csvRes.ok) {
+        continue;
+      }
+      const csvText = await csvRes.text();
+      valuesByTitle[tab.title] = parseCsvRows(csvText);
+    }
+  });
+  await Promise.all(workers);
+
+  if (Object.keys(valuesByTitle).length === 0) {
+    throw new Error(
+      'Data sheet tidak dapat dibaca. Pastikan link Google Spreadsheet dibagikan sebagai "Siapa saja yang memiliki link dapat melihat".'
+    );
+  }
+
+  return {
+    spreadsheetId,
+    title: cleanTitle,
+    webViewLink: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+    sheets: tabs,
+    valuesByTitle,
+    syncedAt: new Date().toISOString(),
+  };
+}

@@ -27,6 +27,7 @@ import {
 } from './lib/firebaseAuth';
 import {
   extractSpreadsheetIdFromInput,
+  fetchPublicSpreadsheetDirect,
   findMppSemestaSpreadsheets,
   getDriveFileMeta,
   getSheetValues,
@@ -95,6 +96,27 @@ const AUTO_SYNC_INTERVAL_MS = 30_000;
 const KOMPAS_MPP_LOGO = '/assets/aistudio/Logo_KOMPAS_MPP_BPJS_Kesehatan_1534f40d.png';
 const DEFAULT_MPP_SPREADSHEET_ID = '1QMr6nKzyMDZAVLUbCXctArwNt0JOz8WHvpedV9rEWSU';
 const DEFAULT_MPP_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_MPP_SPREADSHEET_ID}/edit`;
+const PUBLIC_SPREADSHEET_STORAGE_KEY = 'mpp_public_spreadsheet_id';
+const LOCAL_MANUAL_ENTRIES_STORAGE_KEY = 'mpp_local_manual_entries';
+
+function readLocalManualEntries(): MppManualEntryDoc[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_MANUAL_ENTRIES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as MppManualEntryDoc[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalManualEntries(entries: MppManualEntryDoc[]): void {
+  try {
+    localStorage.setItem(LOCAL_MANUAL_ENTRIES_STORAGE_KEY, JSON.stringify(entries));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function formatTimeId(date: Date | null): string {
   if (!date) return '—';
@@ -156,7 +178,9 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isManualEntryModalOpen, setIsManualEntryModalOpen] = useState<boolean>(false);
   const [firestoreManualEntries, setFirestoreManualEntries] = useState<MppManualEntryDoc[]>([]);
-  const [serverManualEntries, setServerManualEntries] = useState<MppManualEntryDoc[]>([]);
+  const [serverManualEntries, setServerManualEntries] = useState<MppManualEntryDoc[]>(() =>
+    readLocalManualEntries()
+  );
   const [firestoreMappingsByKey, setFirestoreMappingsByKey] = useState<
     Record<string, Partial<ColumnMapping>>
   >({});
@@ -436,124 +460,175 @@ export default function App() {
     [pushSnapshotToServer]
   );
 
+  const applyLoadedWorkspace = useCallback(
+    (
+      data: {
+        mode?: 'server_live' | 'snapshot';
+        spreadsheetId: string;
+        title?: string;
+        webViewLink?: string;
+        modifiedTime?: string;
+        sheets: SheetTabInfo[];
+        valuesByTitle?: Record<string, string[][]>;
+        manualEntries?: MppManualEntryDoc[];
+        syncedAt?: string;
+      },
+      preserveSelectedTab = true
+    ) => {
+      if (Array.isArray(data.manualEntries)) {
+        setServerManualEntries(data.manualEntries);
+      }
+
+      const valuesMap = data.valuesByTitle ?? {};
+      hasServerDataRef.current = true;
+      setServerValuesByTitle(valuesMap);
+      setSyncSourceMode(data.mode === 'snapshot' ? 'snapshot' : 'server_live');
+
+      activeFileIdRef.current = data.spreadsheetId;
+      lastModifiedRef.current = data.modifiedTime;
+      setActiveFile({
+        id: data.spreadsheetId,
+        name: data.title || 'MPP Semesta',
+        webViewLink: data.webViewLink,
+        modifiedTime: data.modifiedTime,
+      });
+      setSpreadsheetUrl(
+        data.webViewLink || `https://docs.google.com/spreadsheets/d/${data.spreadsheetId}/edit`
+      );
+      setSheetTabs(data.sheets);
+
+      const rekapTabMatch =
+        data.sheets.find((t) => {
+          const lower = t.title.trim().toLowerCase();
+          return (
+            lower === 'rekapitulasi' ||
+            lower === 'rekap' ||
+            (t.kind === 'rekapitulasi' && !lower.includes('petugas'))
+          );
+        }) ?? data.sheets.find((t) => t.kind === 'rekapitulasi');
+
+      const rekapPetugasMatch =
+        data.sheets.find((t) => {
+          const lower = t.title.trim().toLowerCase();
+          return (lower.includes('rekap') && lower.includes('petugas')) || lower === 'petugas';
+        }) ?? rekapTabMatch;
+
+      const loadedSheets = data.sheets;
+      const currentSelectedMonths = selectedMonthsRef.current;
+      const validSelectedMonths = preserveSelectedTab
+        ? currentSelectedMonths.filter((m) => loadedSheets.some((t) => t.title === m))
+        : [];
+
+      const currentSelectedTitle = selectedSheetTitleRef.current;
+      const targetTab =
+        (validSelectedMonths.length > 0 &&
+          loadedSheets.find((t) => t.title === validSelectedMonths[0])) ||
+        (preserveSelectedTab &&
+          currentSelectedTitle &&
+          loadedSheets.find((t) => t.title === currentSelectedTitle)) ||
+        rekapTabMatch ||
+        loadedSheets[0];
+
+      if (validSelectedMonths.length > 0) {
+        if (
+          validSelectedMonths.length !== currentSelectedMonths.length ||
+          validSelectedMonths.some((m, i) => m !== currentSelectedMonths[i])
+        ) {
+          selectedMonthsRef.current = validSelectedMonths;
+          setSelectedMonths(validSelectedMonths);
+        }
+      } else if (currentSelectedMonths.length > 0) {
+        selectedMonthsRef.current = [];
+        setSelectedMonths([]);
+      }
+
+      if (targetTab) {
+        selectedSheetTitleRef.current = targetTab.title;
+        setSelectedSheetTitle(targetTab.title);
+        const nextValues = valuesMap[targetTab.title] ?? [];
+        const hash = JSON.stringify(nextValues);
+        if (hash !== lastValuesHashRef.current) {
+          lastValuesHashRef.current = hash;
+          setRawValues(nextValues);
+        }
+        const rekapTitle = rekapPetugasMatch?.title;
+        if (rekapTitle && valuesMap[rekapTitle]) {
+          setRekapRawValues(valuesMap[rekapTitle]);
+        } else if (targetTab.title === rekapTabMatch?.title) {
+          setRekapRawValues(nextValues);
+        }
+      }
+
+      setLastSyncedAt(data.syncedAt ? new Date(data.syncedAt) : new Date());
+      setDataError(null);
+      setErrorCategory('none');
+    },
+    []
+  );
+
   const loadFromServerSync = useCallback(
     async (silent = false, preserveSelectedTab = true): Promise<boolean> => {
       if (!silent) {
         setIsSyncing(true);
       }
       try {
-        const res = await fetch('/api/sheets/data', {
-          cache: 'no-store',
-        });
+        try {
+          const res = await fetch('/api/sheets/data', {
+            cache: 'no-store',
+          });
+          const isJson = res.headers
+            .get('content-type')
+            ?.toLowerCase()
+            .includes('application/json');
 
-        if (!res.ok) {
-          return false;
+          if (res.ok && isJson) {
+            const data = (await res.json()) as {
+              available?: boolean;
+              mode?: 'server_live' | 'snapshot';
+              spreadsheetId?: string;
+              title?: string;
+              webViewLink?: string;
+              modifiedTime?: string;
+              sheets?: SheetTabInfo[];
+              valuesByTitle?: Record<string, string[][]>;
+              manualEntries?: MppManualEntryDoc[];
+              syncedAt?: string;
+            };
+
+            if (data.available && data.spreadsheetId && Array.isArray(data.sheets)) {
+              applyLoadedWorkspace(
+                {
+                  mode: data.mode,
+                  spreadsheetId: data.spreadsheetId,
+                  title: data.title,
+                  webViewLink: data.webViewLink,
+                  modifiedTime: data.modifiedTime,
+                  sheets: data.sheets,
+                  valuesByTitle: data.valuesByTitle,
+                  manualEntries: data.manualEntries,
+                  syncedAt: data.syncedAt,
+                },
+                preserveSelectedTab
+              );
+              return true;
+            }
+          }
+        } catch {
+          // Backend API unavailable (e.g., static deploy on Vercel/Firebase Hosting) -> fall through to direct fetch
         }
 
-        const data = (await res.json()) as {
-          available?: boolean;
-          mode?: 'server_live' | 'snapshot';
-          spreadsheetId?: string;
-          title?: string;
-          webViewLink?: string;
-          modifiedTime?: string;
-          sheets?: SheetTabInfo[];
-          valuesByTitle?: Record<string, string[][]>;
-          manualEntries?: MppManualEntryDoc[];
-          syncedAt?: string;
-        };
-
-        if (!data.available || !data.spreadsheetId || !Array.isArray(data.sheets)) {
-          return false;
-        }
-
-        if (Array.isArray(data.manualEntries)) {
-          setServerManualEntries(data.manualEntries);
-        }
-
-        const valuesMap = data.valuesByTitle ?? {};
-        hasServerDataRef.current = true;
-        setServerValuesByTitle(valuesMap);
-        setSyncSourceMode(data.mode === 'server_live' ? 'server_live' : 'snapshot');
-
-        activeFileIdRef.current = data.spreadsheetId;
-        lastModifiedRef.current = data.modifiedTime;
-        setActiveFile({
-          id: data.spreadsheetId,
-          name: data.title || 'MPP Semesta',
-          webViewLink: data.webViewLink,
-          modifiedTime: data.modifiedTime,
-        });
-        setSpreadsheetUrl(
-          data.webViewLink || `https://docs.google.com/spreadsheets/d/${data.spreadsheetId}/edit`
+        // Fallback: fetch public Google Spreadsheet directly from browser (works on Vercel & static hosting)
+        const storedPublicId = localStorage.getItem(PUBLIC_SPREADSHEET_STORAGE_KEY);
+        const targetId =
+          activeFileIdRef.current || storedPublicId || DEFAULT_MPP_SPREADSHEET_ID;
+        const directData = await fetchPublicSpreadsheetDirect(targetId);
+        applyLoadedWorkspace(
+          {
+            ...directData,
+            mode: 'server_live',
+          },
+          preserveSelectedTab
         );
-        setSheetTabs(data.sheets);
-
-        const rekapTabMatch =
-          data.sheets.find((t) => {
-            const lower = t.title.trim().toLowerCase();
-            return (
-              lower === 'rekapitulasi' ||
-              lower === 'rekap' ||
-              (t.kind === 'rekapitulasi' && !lower.includes('petugas'))
-            );
-          }) ?? data.sheets.find((t) => t.kind === 'rekapitulasi');
-
-        const rekapPetugasMatch =
-          data.sheets.find((t) => {
-            const lower = t.title.trim().toLowerCase();
-            return (lower.includes('rekap') && lower.includes('petugas')) || lower === 'petugas';
-          }) ?? rekapTabMatch;
-
-        const loadedSheets = data.sheets;
-        const currentSelectedMonths = selectedMonthsRef.current;
-        const validSelectedMonths = preserveSelectedTab
-          ? currentSelectedMonths.filter((m) => loadedSheets.some((t) => t.title === m))
-          : [];
-
-        const currentSelectedTitle = selectedSheetTitleRef.current;
-        const targetTab =
-          (validSelectedMonths.length > 0 &&
-            data.sheets.find((t) => t.title === validSelectedMonths[0])) ||
-          (preserveSelectedTab &&
-            currentSelectedTitle &&
-            data.sheets.find((t) => t.title === currentSelectedTitle)) ||
-          rekapTabMatch ||
-          data.sheets[0];
-
-        if (validSelectedMonths.length > 0) {
-          if (
-            validSelectedMonths.length !== currentSelectedMonths.length ||
-            validSelectedMonths.some((m, i) => m !== currentSelectedMonths[i])
-          ) {
-            selectedMonthsRef.current = validSelectedMonths;
-            setSelectedMonths(validSelectedMonths);
-          }
-        } else if (currentSelectedMonths.length > 0) {
-          selectedMonthsRef.current = [];
-          setSelectedMonths([]);
-        }
-
-        if (targetTab) {
-          selectedSheetTitleRef.current = targetTab.title;
-          setSelectedSheetTitle(targetTab.title);
-          const nextValues = valuesMap[targetTab.title] ?? [];
-          const hash = JSON.stringify(nextValues);
-          if (hash !== lastValuesHashRef.current) {
-            lastValuesHashRef.current = hash;
-            setRawValues(nextValues);
-          }
-          const rekapTitle = rekapPetugasMatch?.title;
-          if (rekapTitle && valuesMap[rekapTitle]) {
-            setRekapRawValues(valuesMap[rekapTitle]);
-          } else if (targetTab.title === rekapTabMatch?.title) {
-            setRekapRawValues(nextValues);
-          }
-        }
-
-        setLastSyncedAt(data.syncedAt ? new Date(data.syncedAt) : new Date());
-        setDataError(null);
-        setErrorCategory('none');
         return true;
       } catch {
         return false;
@@ -563,7 +638,7 @@ export default function App() {
         }
       }
     },
-    []
+    [applyLoadedWorkspace]
   );
 
   const connectPublicSpreadsheetLink = useCallback(
@@ -572,40 +647,73 @@ export default function App() {
       setDataError(null);
       setErrorCategory('none');
       try {
-        const res = await fetch('/api/sheets/public-source', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ spreadsheetInput: linkOrId }),
-        });
+        try {
+          const res = await fetch('/api/sheets/public-source', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ spreadsheetInput: linkOrId }),
+          });
+          const isJson = res.headers
+            .get('content-type')
+            ?.toLowerCase()
+            .includes('application/json');
 
-        const data = (await res.json().catch(() => ({}))) as {
-          available?: boolean;
-          error?: string;
-        };
-
-        if (!res.ok || !data.available) {
-          setErrorCategory('other');
-          setDataError(
-            data.error ||
-              'Gagal menghubungkan link Google Spreadsheet. Pastikan link dibagikan sebagai "Siapa saja yang memiliki link dapat melihat".'
-          );
-          return false;
+          if (res.ok && isJson) {
+            const data = (await res.json().catch(() => ({}))) as {
+              available?: boolean;
+              spreadsheetId?: string;
+            };
+            if (data.available) {
+              if (data.spreadsheetId) {
+                localStorage.setItem(PUBLIC_SPREADSHEET_STORAGE_KEY, data.spreadsheetId);
+              }
+              oauthDirectReadableRef.current = false;
+              await loadFromServerSync(false, false);
+              return true;
+            }
+          } else if (
+            isJson &&
+            res.status !== 404 &&
+            res.status !== 405
+          ) {
+            const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+            setErrorCategory('other');
+            setDataError(
+              errPayload.error ||
+                'Gagal menghubungkan link Google Spreadsheet. Pastikan link dibagikan sebagai "Siapa saja yang memiliki link dapat melihat".'
+            );
+            return false;
+          }
+        } catch {
+          // Backend API unavailable (Vercel static / Firebase Hosting) -> fall back to browser-direct fetch
         }
 
+        const directData = await fetchPublicSpreadsheetDirect(linkOrId);
+        localStorage.setItem(PUBLIC_SPREADSHEET_STORAGE_KEY, directData.spreadsheetId);
         oauthDirectReadableRef.current = false;
-        await loadFromServerSync(false, false);
+        applyLoadedWorkspace(
+          {
+            ...directData,
+            mode: 'server_live',
+          },
+          false
+        );
         return true;
-      } catch {
+      } catch (err) {
         setErrorCategory('other');
-        setDataError('Gagal menghubungi server untuk sinkronisasi link spreadsheet.');
+        setDataError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal menghubungkan link Google Spreadsheet. Pastikan link dibagikan sebagai "Siapa saja yang memiliki link dapat melihat".'
+        );
         return false;
       } finally {
         setIsConnectingPublic(false);
       }
     },
-    [loadFromServerSync]
+    [applyLoadedWorkspace, loadFromServerSync]
   );
 
   const fetchSheetContent = useCallback(
@@ -2065,25 +2173,47 @@ export default function App() {
       await createManualEntry(firebaseUser, input);
       return;
     }
-    const res = await fetch('/api/sheets/manual-entries', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    const payload = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      manualEntries?: MppManualEntryDoc[];
+    try {
+      const res = await fetch('/api/sheets/manual-entries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      const isJson = res.headers.get('content-type')?.toLowerCase().includes('application/json');
+      if (res.status !== 404 && res.status !== 405 && isJson) {
+        const payload = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          manualEntries?: MppManualEntryDoc[];
+        };
+        if (!res.ok) {
+          throw new Error(payload.error || 'Gagal menyimpan entri manual ke server.');
+        }
+        if (Array.isArray(payload.manualEntries)) {
+          setServerManualEntries(payload.manualEntries);
+          writeLocalManualEntries(payload.manualEntries);
+        }
+        if (!activeFileIdRef.current) {
+          await loadFromServerSync(true, true);
+        }
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Gagal menyimpan')) {
+        throw err;
+      }
+    }
+
+    const newEntry: MppManualEntryDoc = {
+      entryId: `entry_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      workspaceId: activeFileIdRef.current || DEFAULT_MPP_SPREADSHEET_ID,
+      ownerUid: 'local',
+      status: 'active',
+      ...input,
     };
-    if (!res.ok) {
-      throw new Error(payload.error || 'Gagal menyimpan entri manual ke server.');
-    }
-    if (Array.isArray(payload.manualEntries)) {
-      setServerManualEntries(payload.manualEntries);
-    }
-    if (!activeFileIdRef.current) {
-      await loadFromServerSync(true, true);
-    }
+    const next = [...serverManualEntries, newEntry];
+    setServerManualEntries(next);
+    writeLocalManualEntries(next);
   };
 
   const handleUpdateManualEntry = async (entryId: string, input: MppManualEntryInput) => {
@@ -2091,22 +2221,46 @@ export default function App() {
       await updateManualEntry(firebaseUser, entryId, input);
       return;
     }
-    const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    const payload = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      manualEntries?: MppManualEntryDoc[];
+    try {
+      const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      const isJson = res.headers.get('content-type')?.toLowerCase().includes('application/json');
+      if (res.status !== 404 && res.status !== 405 && isJson) {
+        const payload = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          manualEntries?: MppManualEntryDoc[];
+        };
+        if (!res.ok) {
+          throw new Error(payload.error || 'Gagal memperbarui entri manual di server.');
+        }
+        if (Array.isArray(payload.manualEntries)) {
+          setServerManualEntries(payload.manualEntries);
+          writeLocalManualEntries(payload.manualEntries);
+        }
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Gagal memperbarui')) {
+        throw err;
+      }
+    }
+
+    const updatedEntry: MppManualEntryDoc = {
+      entryId,
+      workspaceId: activeFileIdRef.current || DEFAULT_MPP_SPREADSHEET_ID,
+      ownerUid: 'local',
+      status: 'active',
+      ...input,
     };
-    if (!res.ok) {
-      throw new Error(payload.error || 'Gagal memperbarui entri manual di server.');
-    }
-    if (Array.isArray(payload.manualEntries)) {
-      setServerManualEntries(payload.manualEntries);
-    }
+    const next = serverManualEntries.some((item) => item.entryId === entryId)
+      ? serverManualEntries.map((item) => (item.entryId === entryId ? updatedEntry : item))
+      : [...serverManualEntries, updatedEntry];
+    setServerManualEntries(next);
+    writeLocalManualEntries(next);
   };
 
   const handleDeleteManualEntry = async (entryId: string) => {
@@ -2114,20 +2268,35 @@ export default function App() {
       await deleteManualEntry(firebaseUser, entryId);
       return;
     }
-    const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
-      method: 'DELETE',
-    });
-    const payload = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      manualEntries?: MppManualEntryDoc[];
-    };
-    if (!res.ok) {
-      throw new Error(payload.error || 'Gagal menghapus entri manual dari server.');
+    try {
+      const res = await fetch(`/api/sheets/manual-entries/${encodeURIComponent(entryId)}`, {
+        method: 'DELETE',
+      });
+      const isJson = res.headers.get('content-type')?.toLowerCase().includes('application/json');
+      if (res.status !== 404 && res.status !== 405 && isJson) {
+        const payload = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          manualEntries?: MppManualEntryDoc[];
+        };
+        if (!res.ok) {
+          throw new Error(payload.error || 'Gagal menghapus entri manual dari server.');
+        }
+        if (Array.isArray(payload.manualEntries)) {
+          setServerManualEntries(payload.manualEntries);
+          writeLocalManualEntries(payload.manualEntries);
+        }
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Gagal menghapus')) {
+        throw err;
+      }
     }
-    if (Array.isArray(payload.manualEntries)) {
-      setServerManualEntries(payload.manualEntries);
-    }
+
+    const next = serverManualEntries.filter((item) => item.entryId !== entryId);
+    setServerManualEntries(next);
+    writeLocalManualEntries(next);
   };
 
   const handleSelectCustomSpreadsheet = async (spreadsheetId: string) => {
